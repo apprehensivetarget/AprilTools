@@ -4,15 +4,15 @@ A marker-based camera tracker for Blender. Print a tag, film it, and get a movin
 This is a fork of [thegoodhen/AprilTools](https://github.com/thegoodhen/AprilTools), which has a [video introduction](https://www.youtube.com/watch?v=2vklmguETyI). It is based on the [AprilTag library](https://april.eecs.umich.edu/software/apriltag.html) by the University of Michigan.
 
 ## Quick start
-1. [Build the program](#building). There is also a prebuilt `apriltools.exe` for Windows in `bin`, but it is older than the source code and only has the options marked with * [below](#options).
-2. Print a page of `bin/project_apriltag36h11.pdf`. You can cut out the tag along the dotted line.
+1. On Windows, download `apriltools-windows.zip` from the [latest release](https://github.com/apprehensivetarget/AprilTools/releases/latest), unpack it and open a command prompt in that folder. If Windows says that `VCRUNTIME140.dll` is missing, install the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). On other systems, [build the program](#building).
+2. Print a page of `project_apriltag36h11.pdf` (in the download, or in the `bin` folder of the source code). You can cut out the tag along the dotted line.
 3. Film your scene with the tag in it.
 4. Track the footage. `--path` is a video, or a folder with numbered images (.png, .jpg, .jp2 or .bmp):
    ```
    apriltools --path "C:/myFootage/shot.mp4" --focal-length-mm 35 --sensor-width 36 --tag-size 173
    ```
    The tag size is the side of the black square on your print in millimeters. If you don't know the focal length, [estimate it](#focal-length).
-5. In Blender (2.80 or newer), install `bin/apriltags_import.py` under Edit > Preferences > Add-ons.
+5. In Blender (2.80 or newer), install `apriltags_import.py` (from the same place as the pdf) under Edit > Preferences > Add-ons.
 6. In Object Mode, choose File > Import > AprilTools tracking data, and open the track. It is called `track.txt` and is in the folder with your images, or `shot_track.txt` next to a video called `shot.mp4`.
 
 When importing, you can choose whether the camera moves around the tag (the default) or the tag moves in front of the camera. The import replaces the objects called "Camera" and "marker", if there are any. The footage becomes the background of the camera, with image or video frame N on frame N.
@@ -22,12 +22,12 @@ Phones often record with a variable frame rate, which makes the footage drift fr
 ## Options
 | Option | Meaning |
 |---|---|
-| `--path` * | Video, or folder with images (the prebuilt program only supports folders) |
-| `--focal-length-mm`, `--sensor-width` * | Focal length and width of the camera sensor in mm |
-| `--focal-length-pixels` * | Focal length in pixels, instead of the above |
-| `--tag-size` * | Side of the black square in mm. The default of 173 is only right if the page was printed at 100% |
-| `--estimate-focal-length` * | [Estimate the focal length](#focal-length) instead of tracking |
-| `--quick` * | Faster, but less accurate |
+| `--path` | Video, or folder with images |
+| `--focal-length-mm`, `--sensor-width` | Focal length and width of the camera sensor in mm |
+| `--focal-length-pixels` | Focal length in pixels, instead of the above |
+| `--tag-size` | Side of the black square in mm. The default of 173 is only right if the page was printed at 100% |
+| `--estimate-focal-length` | [Estimate the focal length](#focal-length) instead of tracking |
+| `--quick` | Faster, but less accurate |
 | `--multi-tag` | [Use several tags together](#several-tags) |
 | `--estimate-lens` | [Estimate the focal length and the lens distortion](#lens-distortion) instead of tracking |
 | `--distortion`, `--undistort` | [Correct the lens distortion](#lens-distortion) |
@@ -102,7 +102,7 @@ python3 tests/test_tracker.py build --keep footage
 blender -b --factory-startup --python-exit-code 1 --python tests/test_import.py -- footage
 ```
 
-GitHub also builds and tests every change on Linux, macOS and Windows. You can download the results under Actions > Build > Artifacts if you are signed in. The Windows one includes OpenCV; for the others, it has to be installed (on Linux, the version from Ubuntu 24.04). Pushing a tag like `v1.2` publishes them as a release.
+GitHub also builds and tests every change on Linux, macOS and Windows. You can download the results under Actions > Build > Artifacts if you are signed in. The Windows one includes OpenCV; for the others, it has to be installed (on Linux, the version from Ubuntu 24.04). Pushing a tag like `v1.3` publishes them as a release.
 
 ## License
 GNU GPL 3, see [LICENSE](LICENSE).
