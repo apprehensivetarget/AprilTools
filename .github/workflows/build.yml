@@ -68,6 +68,11 @@ jobs:
           fi
           if [ "${{ matrix.name }}" = macos ]; then
             dylibbundler -od -b -x package/apriltools -d package/libs -p @executable_path/libs
+            # it leaves duplicate search paths, which macOS refuses to load, and we don't need any
+            for file in package/apriltools package/libs/*.dylib; do
+              while install_name_tool -delete_rpath @executable_path/libs/ "$file" 2>/dev/null; do :; done
+              codesign --force --sign - "$file"
+            done
             # it has to work without Homebrew
             if otool -L package/apriltools package/libs/*.dylib | grep -E '^[[:space:]]+(/opt/homebrew|/usr/local|@rpath)'; then
               exit 1
