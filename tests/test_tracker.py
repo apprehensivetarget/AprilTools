@@ -3,6 +3,7 @@
 With --keep, the footage with lens distortion and its tracks are written to FOLDER, for tests/test_import.py.
 """
 import argparse
+import json
 import math
 import pathlib
 import shutil
@@ -136,6 +137,33 @@ with tempfile.TemporaryDirectory() as tmp:
         check(lens / result, lens / "truth.txt", 60, 1, 2)
     assert (lens / "preview.mp4").stat().st_size > 10000 and (lens / "video_preview.mp4").stat().st_size > 10000
     assert len(list((lens / "undistorted").iterdir())) == 60
+
+    # The photogrammetry export has the same cameras as the track, in both formats.
+    output = track("video.mp4", *LENS, "--distortion=-0.2,0.05", "--multi-tag", "--photogrammetry", "--max-images", "10",
+                   cwd=lens)
+    export = lens / "video_photogrammetry"
+    assert "Exported 10 images" in output and len(list((export / "images").iterdir())) == 10
+    json.loads((export / "meshroom.mg").read_text())
+    scene = json.loads((export / "cameras.sfm").read_text())
+    colmap = (export / "sparse" / "0" / "images.txt").read_text().splitlines()[::2]
+    rows = read(lens / "video_track.txt")[1:]
+    assert len(colmap) == len(scene["views"]) == len(scene["poses"]) == 10
+    for i, (line, view, pose) in enumerate(zip(colmap, scene["views"], scene["poses"])):
+        row = rows[i * 59 // 9]
+        rotation = matrix(*row[1:4])
+        w, x, y, z, *translation = map(float, line.split()[1:8])
+        assert math.dist(translation, row[4:]) < 1e-5
+        from_quaternion = [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                           2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                           2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]
+        assert math.dist(from_quaternion, rotation) < 1e-5
+        transform = pose["pose"]["transform"]
+        assert math.dist(transform["rotation"], [rotation[3 * r + c] for c in range(3) for r in range(3)]) < 1e-5
+        center = [-sum(rotation[3 * r + c] * row[4 + r] for r in range(3)) for c in range(3)]
+        assert math.dist(transform["center"], center) < 1e-5
+        assert pathlib.Path(view["path"]).samefile(export / "images" / line.split()[9])
+    assert run("video.mp4", *LENS, "--photogrammetry", cwd=lens).returncode == 1  # don't mix it with old images
+
     if args.keep:
         shutil.copytree(lens, args.keep, dirs_exist_ok=True)
 

@@ -544,20 +544,6 @@ double medianError(const std::vector<View> &views, const TagMap &tags, const Cam
   return errors[errors.size()/2];
 }
 
-template<typename T> static std::vector<T> pickEvenly(const std::vector<T> &all, size_t count)
-{
-  if(all.size()<=count)
-  {
-    return all;
-  }
-  std::vector<T> picked;
-  for(size_t i=0; i<count; i++)
-  {
-    picked.push_back(all[i*(all.size()-1)/(count-1)]);
-  }
-  return picked;
-}
-
 static bool seesAny(const View &view, const TagMap &tags)
 {
   return std::any_of(view.tags.begin(),view.tags.end(),[&](const Observation &seen){return tags.count(seen.id)>0;});

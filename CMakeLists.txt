@@ -8,7 +8,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package( OpenCV REQUIRED COMPONENTS core calib3d imgcodecs imgproc videoio )
+# OpenCV 5 has split calib3d into calib and geometry
+find_package( OpenCV REQUIRED COMPONENTS core imgcodecs imgproc videoio OPTIONAL_COMPONENTS calib3d calib geometry )
 find_package( Threads REQUIRED )
 
 set(BUILD_SHARED_LIBS OFF)

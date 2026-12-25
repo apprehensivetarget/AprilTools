@@ -61,6 +61,21 @@ struct LensUncertainty
 /** Return the median distance in pixels between where the tag corners were seen and where they should be. */
 double medianError(const std::vector<View> &views, const TagMap &tags, const CameraPoses &poses, const Camera &camera, double tagSize);
 
+/** Return at most the given number (at least 2) of elements, evenly spread. */
+template<typename T> std::vector<T> pickEvenly(const std::vector<T> &all, size_t count)
+{
+  if(all.size()<=count)
+  {
+    return all;
+  }
+  std::vector<T> picked;
+  for(size_t i=0; i<count; i++)
+  {
+    picked.push_back(all[i*(all.size()-1)/(count-1)]);
+  }
+  return picked;
+}
+
 /** Return the corners of a tag of the given size, in its own coordinates and in the order used by AprilTag. */
 std::vector<cv::Vec3d> tagCorners(double tagSize);
 

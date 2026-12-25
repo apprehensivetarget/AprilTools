@@ -32,6 +32,7 @@ Phones often record with a variable frame rate, which makes the footage drift fr
 | `--estimate-lens` | [Estimate the focal length and the lens distortion](#lens-distortion) instead of tracking |
 | `--distortion`, `--undistort` | [Correct the lens distortion](#lens-distortion) |
 | `--preview` | Write a video (`preview.mp4`) with the tags drawn on the footage: green where they were detected, yellow where they should be but weren't seen |
+| `--photogrammetry`, `--max-images` | [Export for making a 3D model](#3d-models-and-gaussian-splats) |
 | `--family` | Kind of tag, for example `tagStandard41h12`. The default is `tag36h11`, which is the one in the pdf |
 | `--threads` | Number of threads. The default is one per core, but at most 8; each one needs about 230 MB for 4K footage |
 
@@ -58,6 +59,28 @@ This prints the options to use for tracking, for example:
 apriltools --path "C:/myFootage" --focal-length-pixels 1512.30 --distortion -0.12000,0.03000 --undistort --tag-size 173
 ```
 `--undistort` writes a corrected copy of the footage to a folder called `undistorted`, which is then used in Blender. The values are only valid for the same camera, zoom and resolution.
+
+### 3D models and Gaussian splats
+If you film something from all sides, COLMAP or Meshroom can turn the footage into a 3D model. With `--photogrammetry`, AprilTools gives them the camera positions, so it also works for objects where they can't find those themselves, and the model has the right size (one unit is one meter). Put several tags around the object, so that some are always visible, and don't move anything while filming:
+```
+apriltools --path "C:/myFootage/shot.mp4" --focal-length-pixels 1512.30 --distortion -0.12000,0.03000 --tag-size 100 --multi-tag --photogrammetry
+```
+This creates the folder `shot_photogrammetry` (or `photogrammetry` in the folder with your images) with up to 200 evenly spread images (change this with `--max-images`). The lens distortion is already removed from them if you use `--distortion`.
+
+**COLMAP:** run this in the folder. The numbers after `camera_params` are the last four in `sparse/0/cameras.txt`:
+```
+colmap feature_extractor --database_path database.db --image_path images --ImageReader.single_camera 1 --ImageReader.camera_model PINHOLE --ImageReader.camera_params "1512.30,1512.30,960,540"
+colmap exhaustive_matcher --database_path database.db
+colmap point_triangulator --database_path database.db --image_path images --input_path sparse/0 --output_path sparse/0
+```
+Now the folder can be used by programs for Gaussian splats that read COLMAP projects. For a dense point cloud (which needs an NVIDIA graphics card), continue with:
+```
+colmap image_undistorter --image_path images --input_path sparse/0 --output_path dense
+colmap patch_match_stereo --workspace_path dense
+colmap stereo_fusion --workspace_path dense --output_path dense/fused.ply
+```
+
+**Meshroom** (2025.1 or newer): open `meshroom.mg` and press Start. It is Meshroom's normal pipeline, but uses our cameras. The folder can't be moved, because Meshroom needs absolute paths.
 
 ## Building
 You need CMake 3.16 or newer and OpenCV:

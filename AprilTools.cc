@@ -46,6 +46,7 @@ either expressed or implied, of the Regents of The University of Michigan.
 #include <cmath>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -407,12 +408,11 @@ public:
     {
       td->quad_decimate=(float)decimate;
       zarray_t* detections=apriltag_detector_detect(td, &im);
+      float clarity=0;
       for(int i=0; i<zarray_size(detections); i++)
       {
         apriltag_detection_t* det;
         zarray_get(detections,i,&det);
-        //the detections are sorted by id
-        bool isCopy=!frame.tags.empty() && frame.tags.back().id==det->id;
         Observation tag;
         tag.id=det->id;
         const double margin=img.cols/200.0;
@@ -422,9 +422,17 @@ public:
           tag.corners[j]=cv::Vec2d(det->p[j][0],det->p[j][1]);
           tag.nearEdge=tag.nearEdge || det->p[j][0]<margin || det->p[j][1]<margin || det->p[j][0]>img.cols-margin || det->p[j][1]>img.rows-margin;
         }
+        //The detections are sorted by id. If there are several with the same one, only the clearest is the tag.
+        bool isCopy=!frame.tags.empty() && frame.tags.back().id==det->id;
         if((tagId==-1 || det->id==tagId) && !isCopy)
         {
           frame.tags.push_back(tag);
+          clarity=det->decision_margin;
+        }
+        else if(isCopy && det->decision_margin>clarity)
+        {
+          frame.tags.back()=tag;
+          clarity=det->decision_margin;
         }
       }
       apriltag_detections_destroy(detections);
@@ -512,6 +520,135 @@ std::string writeUndistorted(Footage &footage, const Undistorter &undistorter, c
     return "";
   }
   return first;
+}
+
+/**
+ * Write a folder which COLMAP and Meshroom can turn into a 3D model, without having to find out where the camera was: some of the images without lens distortion, and the cameras in the formats of both programs.
+ * One unit is one meter, and the first tag is the origin. Return whether it worked.
+ * */
+bool writePhotogrammetry(Footage &footage, const Undistorter* undistorter, const Camera &camera, cv::Size size, double fmm, double sensorWidth, int threads, const CameraPoses &poses, size_t maxImages)
+{
+  std::vector<size_t> tracked, sharp;
+  for(size_t i=0; i<poses.size(); i++)
+  {
+    if(poses[i])
+    {
+      tracked.push_back(i);
+      if(!footage.frames[i].blurry)
+      {
+        sharp.push_back(i);
+      }
+    }
+  }
+  const std::vector<size_t> chosen=pickEvenly(sharp.empty() ? tracked : sharp, maxImages);
+  auto getName=[](size_t position)
+  {
+    char name[32];
+    snprintf(name,sizeof(name),"%06zu.jpg",position+1);//COLMAP numbers the images in the order of their names, starting at 1
+    return std::string(name);
+  };
+  std::map<const Frame*,size_t> positions;
+  for(size_t i=0; i<chosen.size(); i++)
+  {
+    positions[&footage.frames[chosen[i]]]=i;
+  }
+
+  //Images from a previous run would end up in the 3D model.
+  const std::string folder=footage.outputPath("photogrammetry");
+  if(std::filesystem::exists(folder))
+  {
+    fprintf(stderr,"ERROR: %s already exists. Delete or rename it first.\n",folder.c_str());
+    return false;
+  }
+  std::error_code error;
+  std::filesystem::create_directories(folder+"/images", error);
+  std::filesystem::create_directories(folder+"/sparse/0", error);
+  std::atomic<bool> failed{false};
+  forEachFrame(footage, cv::IMREAD_COLOR, threads, "Exported", [&](int, Frame &frame, cv::Mat &img)
+  {
+    std::map<const Frame*,size_t>::const_iterator position=positions.find(&frame);
+    if(position!=positions.end())
+    {
+      if(undistorter!=NULL)
+      {
+        undistorter->apply(img);
+      }
+      if(!cv::imwrite(folder+"/images/"+getName(position->second), img, {cv::IMWRITE_JPEG_QUALITY,95}))
+      {
+        failed=true;
+      }
+    }
+  });
+
+  std::ofstream cameras(folder+"/sparse/0/cameras.txt"), images(folder+"/sparse/0/images.txt"), points(folder+"/sparse/0/points3D.txt"), sfm(folder+"/cameras.sfm"), scene(folder+"/meshroom.mg");
+  std::string absolute;//Meshroom doesn't support relative paths
+  for(char c : std::filesystem::absolute(folder, error).generic_string())
+  {
+    absolute+=c=='"' || c=='\\' ? std::string("\\")+c : std::string(1,c);
+  }
+  for(std::ofstream* file : {&cameras,&images,&sfm})
+  {
+    file->precision(12);
+  }
+  cameras<<"1 PINHOLE "<<size.width<<" "<<size.height<<" "<<camera.f<<" "<<camera.f<<" "<<camera.cx<<" "<<camera.cy<<"\n";
+  sfm<<"{\n\"version\": [1,2,11],\n\"intrinsics\": [{\"intrinsicId\": 1, \"width\": "<<size.width<<", \"height\": "<<size.height
+     <<", \"sensorWidth\": "<<sensorWidth<<", \"sensorHeight\": "<<sensorWidth*size.height/size.width
+     <<", \"serialNumber\": \"AprilTools\", \"type\": \"pinhole\", \"distortionType\": \"none\", \"undistortionType\": \"none\", \"initializationMode\": \"calibrated\", \"initialFocalLength\": "<<fmm<<", \"focalLength\": "<<fmm
+     <<", \"pixelRatio\": 1, \"pixelRatioLocked\": true, \"offsetLocked\": true, \"scaleLocked\": true, \"principalPoint\": [0,0], \"distortionParams\": \"\", \"undistortionParams\": \"\", \"undistortionOffset\": [0,0], \"locked\": true}],\n\"views\": [";
+  for(size_t i=0; i<chosen.size(); i++)
+  {
+    sfm<<(i>0 ? ",\n" : "\n")<<"{\"viewId\": "<<i+1<<", \"poseId\": "<<i+1<<", \"frameId\": "<<i+1<<", \"intrinsicId\": 1, \"path\": \""<<absolute<<"/images/"<<getName(i)
+       <<"\", \"width\": "<<size.width<<", \"height\": "<<size.height<<"}";
+  }
+  sfm<<"],\n\"poses\": [";
+  for(size_t i=0; i<chosen.size(); i++)
+  {
+    const Pose &pose=*poses[chosen[i]];
+    cv::Vec3d axis;
+    cv::Rodrigues(pose.R, axis);
+    double angle=cv::norm(axis);
+    cv::Vec3d q=angle>0 ? axis*(sin(angle/2)/angle) : axis;
+    //the second line is for the features, which COLMAP finds itself
+    images<<i+1<<" "<<cos(angle/2)<<" "<<q[0]<<" "<<q[1]<<" "<<q[2]<<" "<<pose.t[0]<<" "<<pose.t[1]<<" "<<pose.t[2]<<" 1 "<<getName(i)<<"\n\n";
+
+    cv::Vec3d center=pose.inverse().t;
+    sfm<<(i>0 ? ",\n" : "\n")<<"{\"poseId\": "<<i+1<<", \"pose\": {\"transform\": {\"rotation\": [";
+    for(int j=0; j<9; j++)
+    {
+      sfm<<(j>0 ? "," : "")<<pose.R(j%3,j/3);//column by column
+    }
+    sfm<<"], \"center\": ["<<center[0]<<","<<center[1]<<","<<center[2]<<"]}, \"locked\": true}}";
+  }
+  sfm<<"]\n}\n";
+
+  //Meshroom's default pipeline, but starting with our cameras instead of estimating them
+  scene<<R"({"header": {"releaseVersion": "2025.1.0", "fileVersion": "2.0", "template": true, "nodesVersions": {
+"FeatureExtraction": "1.3", "ImageMatching": "2.0", "FeatureMatching": "2.0", "SfMTriangulation": "1.0", "PrepareDenseScene": "3.1", "DepthMap": "5.0", "DepthMapFilter": "4.0", "Meshing": "7.0", "MeshFiltering": "3.0", "Texturing": "6.0"}},
+"graph": {
+"FeatureExtraction_1": {"nodeType": "FeatureExtraction", "position": [0,0], "inputs": {"input": ")"<<absolute<<R"(/cameras.sfm"}},
+"ImageMatching_1": {"nodeType": "ImageMatching", "position": [200,0], "inputs": {"input": "{FeatureExtraction_1.input}", "featuresFolders": ["{FeatureExtraction_1.output}"]}},
+"FeatureMatching_1": {"nodeType": "FeatureMatching", "position": [400,0], "inputs": {"input": "{ImageMatching_1.input}", "featuresFolders": "{ImageMatching_1.featuresFolders}", "imagePairsList": "{ImageMatching_1.output}", "describerTypes": "{FeatureExtraction_1.describerTypes}"}},
+"SfMTriangulation_1": {"nodeType": "SfMTriangulation", "position": [600,0], "inputs": {"input": "{FeatureMatching_1.input}", "featuresFolders": "{FeatureMatching_1.featuresFolders}", "matchesFolders": ["{FeatureMatching_1.output}"], "describerTypes": "{FeatureMatching_1.describerTypes}"}},
+"PrepareDenseScene_1": {"nodeType": "PrepareDenseScene", "position": [800,0], "inputs": {"input": "{SfMTriangulation_1.output}"}},
+"DepthMap_1": {"nodeType": "DepthMap", "position": [1000,0], "inputs": {"input": "{PrepareDenseScene_1.input}", "imagesFolder": "{PrepareDenseScene_1.output}"}},
+"DepthMapFilter_1": {"nodeType": "DepthMapFilter", "position": [1200,0], "inputs": {"input": "{DepthMap_1.input}", "depthMapsFolder": "{DepthMap_1.output}"}},
+"Meshing_1": {"nodeType": "Meshing", "position": [1400,0], "inputs": {"input": "{DepthMapFilter_1.input}", "depthMapsFolder": "{DepthMapFilter_1.output}"}},
+"MeshFiltering_1": {"nodeType": "MeshFiltering", "position": [1600,0], "inputs": {"inputMesh": "{Meshing_1.outputMesh}"}},
+"Texturing_1": {"nodeType": "Texturing", "position": [1800,0], "inputs": {"input": "{Meshing_1.output}", "imagesFolder": "{DepthMap_1.imagesFolder}", "inputMesh": "{MeshFiltering_1.outputMesh}"}}
+}}
+)";
+  for(std::ofstream* file : {&cameras,&images,&points,&sfm,&scene})
+  {
+    file->close();
+    failed=failed || file->fail();
+  }
+  if(failed)
+  {
+    fprintf(stderr,"ERROR: couldn't write everything to %s\n",folder.c_str());
+    return false;
+  }
+  printf("Exported %zu images and their cameras for COLMAP and Meshroom to: %s\n",chosen.size(),folder.c_str());
+  return true;
 }
 
 /**
@@ -744,6 +881,8 @@ int main(int argc, char *argv[])
   getopt_add_string(getopt, 'd', "distortion", "", "Lens distortion as K1,K2 (the radial distortion coefficients used by OpenCV)");
   getopt_add_bool(getopt, 'u', "undistort", 0, "Write a copy of the images without the lens distortion and use it as the footage in Blender");
   getopt_add_bool(getopt, 'v', "preview", 0, "Write a video that shows the tracked tags");
+  getopt_add_bool(getopt, 'g', "photogrammetry", 0, "Write a folder for making a 3D model with COLMAP or Meshroom");
+  getopt_add_int(getopt, 'i', "max-images", "200", "Maximum number of images for --photogrammetry");
   getopt_add_bool(getopt, 'e', "estimate-focal-length", 0, "Do not track the marker; instead, estimate the camera focal length in pixels from the provided footage.");
   getopt_add_bool(getopt, 'l', "estimate-lens", 0, "Like --estimate-focal-length, but estimate the lens distortion, too");
   getopt_add_bool(getopt, 'q', "quick", 0, "Speed up the process at the expense of reduced accuracy.");
@@ -767,6 +906,8 @@ int main(int argc, char *argv[])
   bool multiTag=getopt_get_bool(getopt, "multi-tag");
   bool undistort=getopt_get_bool(getopt, "undistort");
   bool preview=getopt_get_bool(getopt, "preview");
+  bool photogrammetry=getopt_get_bool(getopt, "photogrammetry");
+  int maxImages=getopt_get_int(getopt, "max-images");
   bool estimateDistortion=getopt_get_bool(getopt, "estimate-lens");
   bool estimate=estimateDistortion || getopt_get_bool(getopt, "estimate-focal-length");
   Camera camera;
@@ -780,6 +921,11 @@ int main(int argc, char *argv[])
   if(threadsSpecified ? settings.threads<1 || settings.threads>1024 : settings.threads!=0)
   {
     fprintf(stderr,"ERROR: --threads has to be between 1 and 1024.\n");
+    return 1;
+  }
+  if(maxImages<2)
+  {
+    fprintf(stderr,"ERROR: --max-images has to be at least 2.\n");
     return 1;
   }
   if(!threadsSpecified)
@@ -1033,6 +1179,10 @@ int main(int argc, char *argv[])
     return 1;
   }
   if(preview && !writePreview(footage, camera, undistorter.get(), size, tags, poses, tagSizeMeters))
+  {
+    return 1;
+  }
+  if(photogrammetry && !writePhotogrammetry(footage, undistorter.get(), camera, size, fmm, sensorWidth, settings.threads, poses, maxImages))
   {
     return 1;
   }
