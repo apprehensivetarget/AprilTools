@@ -4,7 +4,7 @@ A marker-based camera tracker for Blender. Print a tag, film it, and get a movin
 This is a fork of [thegoodhen/AprilTools](https://github.com/thegoodhen/AprilTools), which has a [video introduction](https://www.youtube.com/watch?v=2vklmguETyI). It is based on the [AprilTag library](https://april.eecs.umich.edu/software/apriltag.html) by the University of Michigan.
 
 ## Quick start
-1. On Windows, download `apriltools-windows.zip` from the [latest release](https://github.com/apprehensivetarget/AprilTools/releases/latest), unpack it and open a command prompt in that folder. If Windows says that `VCRUNTIME140.dll` is missing, install the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). On other systems, [build the program](#building).
+1. On Windows, download `apriltools-windows.zip` from the [latest release](https://github.com/apprehensivetarget/AprilTools/releases/latest), unpack it and open a command prompt in that folder. If Windows says that `VCRUNTIME140.dll` is missing, install the [Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). For Macs with Apple silicon, there may be an `apriltools-macos.zip`. It isn't signed, so run `xattr -dr com.apple.quarantine .` in its folder first. On other systems, [build the program](#building).
 2. Print a page of `project_apriltag36h11.pdf` (in the download, or in the `bin` folder of the source code). You can cut out the tag along the dotted line.
 3. Film your scene with the tag in it.
 4. Track the footage. `--path` is a video, or a folder with numbered images (.png, .jpg, .jp2 or .bmp):
@@ -102,7 +102,7 @@ python3 tests/test_tracker.py build --keep footage
 blender -b --factory-startup --python-exit-code 1 --python tests/test_import.py -- footage
 ```
 
-GitHub also builds and tests every change on Linux, macOS and Windows. You can download the results under Actions > Build > Artifacts if you are signed in. The Windows one includes OpenCV; for the others, it has to be installed (on Linux, the version from Ubuntu 24.04). Pushing a tag like `v1.3` publishes them as a release.
+GitHub also builds and tests every change on Linux, macOS and Windows. You can download the results under Actions > Build > Artifacts if you are signed in. The ones for Windows and macOS include OpenCV; on Linux, the version from Ubuntu 24.04 has to be installed. Pushing a tag like `v1.3` publishes them as a release.
 
 ## License
 GNU GPL 3, see [LICENSE](LICENSE).

@@ -5,7 +5,7 @@ on:
   pull_request:
 
 permissions:
-  contents: read
+  contents: write # to add the downloads to a release
 
 jobs:
   build:
@@ -17,6 +17,8 @@ jobs:
           - {name: macos, os: macos-latest}
           - {name: windows, os: windows-latest}
     runs-on: ${{ matrix.os }}
+    # GitHub often has no Mac available for a long time
+    continue-on-error: ${{ matrix.name == 'macos' }}
     defaults:
       run:
         shell: bash
@@ -35,7 +37,7 @@ jobs:
           sudo apt-get install -y libopencv-dev blender
       - name: Install OpenCV (macOS)
         if: matrix.name == 'macos'
-        run: brew install opencv
+        run: brew install opencv dylibbundler
       - name: Install OpenCV (Windows)
         if: matrix.name == 'windows'
         run: |
@@ -64,25 +66,22 @@ jobs:
           else
             cp build/apriltools package/
           fi
+          if [ "${{ matrix.name }}" = macos ]; then
+            dylibbundler -od -b -x package/apriltools -d package/libs -p @executable_path/libs
+            # it has to work without Homebrew
+            ! otool -L package/apriltools package/libs/*.dylib | grep -E '^\s+(/opt/homebrew|/usr/local|@rpath)'
+            package/apriltools --path testAnim --focal-length-mm 35 --sensor-width 36 --tag-size 173
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: apriltools-${{ matrix.name }}
           path: package
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-      - name: Publish
+      - name: Add to the release
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          for name in apriltools-*; do
-            (cd "$name" && zip -r "../$name.zip" .)
-          done
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes
-          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber ./*.zip
+          (cd package && 7z a -tzip "../apriltools-${{ matrix.name }}.zip" .)
+          # another system may have created it already
+          gh release create "$GITHUB_REF_NAME" --generate-notes || gh release view "$GITHUB_REF_NAME"
+          gh release upload "$GITHUB_REF_NAME" --clobber "apriltools-${{ matrix.name }}.zip"
