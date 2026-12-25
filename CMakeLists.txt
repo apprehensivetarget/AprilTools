@@ -8,7 +8,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package( OpenCV REQUIRED COMPONENTS core imgcodecs )
+find_package( OpenCV REQUIRED COMPONENTS core calib3d imgcodecs imgproc videoio )
 find_package( Threads REQUIRED )
 
 set(BUILD_SHARED_LIBS OFF)
@@ -18,6 +18,11 @@ add_subdirectory(apriltag)
 # a new compiler's warnings about the library shouldn't break our build
 set_target_properties( apriltag PROPERTIES COMPILE_WARNING_AS_ERROR OFF )
 
-add_executable( apriltools AprilTools.cc )
+add_executable( apriltools AprilTools.cc solver.cc )
 target_include_directories( apriltools PRIVATE ${OpenCV_INCLUDE_DIRS} )
 target_link_libraries( apriltools ${OpenCV_LIBS} apriltag Threads::Threads )
+
+# makes footage with a known camera track for tests/test_tracker.py
+add_executable( make_footage tests/make_footage.cc )
+target_include_directories( make_footage PRIVATE ${CMAKE_SOURCE_DIR} ${OpenCV_INCLUDE_DIRS} )
+target_link_libraries( make_footage ${OpenCV_LIBS} apriltag )

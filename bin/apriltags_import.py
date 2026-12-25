@@ -11,7 +11,7 @@ bl_info = {
     "name": "Import AprilTools tracking data",
     "location": "File > Import",
     "category": "Import-Export",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (2, 80, 0),
 }
 
@@ -24,9 +24,12 @@ def read_track(filepath):
     if len(rows) < 2 or any(len(row) != 7 for row in rows):
         raise ValueError("expected the camera settings and at least one tracked frame")
 
-    # The recorded path is wrong if it was relative or the footage was moved; the track is saved next to the footage.
+    # The recorded path is wrong if it was relative or the footage was moved. The track is saved next to the footage,
+    # or next to the folder with the undistorted footage.
     if not os.path.isabs(first_image) or not os.path.exists(first_image):
-        first_image = os.path.join(os.path.dirname(filepath), re.split(r"[\\/]", first_image)[-1])
+        parts = re.split(r"[\\/]", first_image)
+        candidates = [os.path.join(os.path.dirname(filepath), *parts[-count:]) for count in (2, 1)]
+        first_image = next(filter(os.path.exists, candidates), candidates[-1])
     return first_image, rows[0][:3], rows[1:]
 
 
@@ -89,7 +92,8 @@ def import_track(operator, context, filepath, target):
     except RuntimeError as e:
         operator.report({'WARNING'}, "The track was imported, but the footage couldn't be loaded: %s" % e)
         return {'FINISHED'}
-    image.source = 'SEQUENCE'
+    if image.source != 'MOVIE':
+        image.source = 'SEQUENCE'
     cam.data.show_background_images = True
     background = cam.data.background_images.new()
     background.image = image

@@ -1,4 +1,6 @@
-"""Usage: blender -b --factory-startup --python-exit-code 1 --python tests/test_import.py"""
+"""Usage: blender -b --factory-startup --python-exit-code 1 --python tests/test_import.py [-- FOOTAGE]
+
+FOOTAGE is a folder kept by test_tracker.py --keep."""
 import os
 import sys
 import tempfile
@@ -49,5 +51,16 @@ with tempfile.TemporaryDirectory() as tmp:
     except RuntimeError:
         pass
     assert set(bpy.data.objects) == objects
+
+# A video and undistorted images are found next to the track, even though it was made with a relative path.
+if "--" in sys.argv:
+    footage = os.path.abspath(sys.argv[sys.argv.index("--") + 1])
+    for track, source, name in (("video_track.txt", 'MOVIE', "video.mp4"),
+                                ("track.txt", 'SEQUENCE', os.path.join("undistorted", "0001.png"))):
+        bpy.ops.import_test.some_data(filepath=os.path.join(footage, track))
+        background = bpy.data.objects["Camera"].data.background_images[0]
+        assert background.image.source == source
+        assert background.image.filepath == os.path.join(footage, name), background.image.filepath
+        assert background.image_user.frame_duration == 60
 
 print("OK")

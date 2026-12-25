@@ -43,8 +43,12 @@ either expressed or implied, of the Regents of The University of Michigan.
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <deque>
 #include <filesystem>
-#include <math.h>
+#include <functional>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,43 +56,79 @@ either expressed or implied, of the Regents of The University of Michigan.
 #include <thread>
 #include <vector>
 
+#include <opencv2/calib3d.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
+
+#include "solver.h"
 
 extern "C"{
 #include "apriltag.h"
+#include "tag16h5.h"
+#include "tag25h9.h"
+#include "tag36h10.h"
 #include "tag36h11.h"
-#include "apriltag_pose.h"
+#include "tagCircle21h7.h"
+#include "tagCircle49h12.h"
+#include "tagCustom48h12.h"
+#include "tagStandard41h12.h"
+#include "tagStandard52h13.h"
 
 #include "common/getopt.h"
 #include "common/g2d.h"
 #include "common/zarray.h"
 }
 
+struct Family
+{
+  const char* name;
+  apriltag_family_t* (*create)();
+  void (*destroy)(apriltag_family_t*);
+  int bitsCorrected;
+};
+
+const Family FAMILIES[]={
+  {"tag36h11", tag36h11_create, tag36h11_destroy, 1},
+  {"tag36h10", tag36h10_create, tag36h10_destroy, 1},
+  {"tag25h9", tag25h9_create, tag25h9_destroy, 1},
+  {"tag16h5", tag16h5_create, tag16h5_destroy, 0},//with so few bits, correcting errors would find tags everywhere
+  {"tagCircle21h7", tagCircle21h7_create, tagCircle21h7_destroy, 1},
+  {"tagCircle49h12", tagCircle49h12_create, tagCircle49h12_destroy, 1},
+  {"tagCustom48h12", tagCustom48h12_create, tagCustom48h12_destroy, 1},
+  {"tagStandard41h12", tagStandard41h12_create, tagStandard41h12_destroy, 1},
+  {"tagStandard52h13", tagStandard52h13_create, tagStandard52h13_destroy, 1},
+};
+
 struct Frame
 {
-  std::string name;
-  long long number;//the number in the filename, which is also the frame number in the track
+  std::string name;//empty for videos
+  long long number;//the number in the filename or the position in the video, which is also the frame number in the track
+  bool loaded=false;
+  bool blurry=false;//the tag was only found after scaling the image down
+  cv::Size size;
+  std::vector<Observation> tags;
+};
+
+struct Footage
+{
+  std::string path;//a video, or a folder ending with a slash
+  bool isVideo;
+  std::deque<Frame> frames;//for a video, this is filled while reading it for the first time
+
+  /** Return the path for a file we create; it is placed in the folder with the images, or next to the video. */
+  std::string outputPath(const std::string &name) const
+  {
+    return isVideo ? std::filesystem::path(path).replace_extension().string()+"_"+name : path+name;
+  }
 };
 
 struct Settings
 {
-  std::string path;//always ends with a slash
+  const Family* family;
+  int threads;
   bool quick;
-  bool estimateF;
-  int tagId;
-  double fpx;//focal length in px
-  double tagSize;//in mm
-};
-
-struct FrameResult
-{
-  bool loaded=false;
-  bool found=false;
-  bool blurry=false;//the tag was only found after scaling the image down
-  double eulers[3];
-  double translation[3];
-  double pixelF=-1;
 };
 
 /**
@@ -102,15 +142,25 @@ double getPixelFFromIntersections(const double* principal, const double* m, cons
 }
 
 /*
- * Calculate the pixel focal length, based on the detection object provided and the principal point. Return -1 if this view of the tag doesn't allow it.
+ * Calculate the pixel focal length, based on the observed tag and the principal point. Return -1 if this view of the tag doesn't allow it.
  * */
-double getPixelF(apriltag_detection_t* det, const double* principal)
+double getPixelF(const Observation &tag, const double* principal)
 {
+  double p[4][2];
+  double c[2]={0,0};
+  for(int i=0; i<4; i++)
+  {
+    for(int j=0; j<2; j++)
+    {
+      p[i][j]=tag.corners[i][j];
+      c[j]+=p[i][j]/4;
+    }
+  }
   g2d_line_t lAB, lCD, lAD, lBC;
-  g2d_line_init_from_points(&lAB, det->p[0], det->p[1]);
-  g2d_line_init_from_points(&lCD, det->p[2], det->p[3]);
-  g2d_line_init_from_points(&lAD, det->p[0], det->p[3]);
-  g2d_line_init_from_points(&lBC, det->p[1], det->p[2]);
+  g2d_line_init_from_points(&lAB, p[0], p[1]);
+  g2d_line_init_from_points(&lCD, p[2], p[3]);
+  g2d_line_init_from_points(&lAD, p[0], p[3]);
+  g2d_line_init_from_points(&lBC, p[1], p[2]);
 
   double m[2];
   double n[2];
@@ -120,8 +170,8 @@ double getPixelF(apriltag_detection_t* det, const double* principal)
   }
 
   //If the intersections are "too far", this suggest the lines being close to parallel. In such cases, the result is numerically unstable and should be discarded.
-  double dist1=hypot(det->c[0]-m[0], det->c[1]-m[1]);
-  double dist2=hypot(det->c[0]-n[0], det->c[1]-n[1]);
+  double dist1=hypot(c[0]-m[0], c[1]-m[1]);
+  double dist2=hypot(c[0]-n[0], c[1]-n[1]);
   double thres=5*principal[0];//since the principal point is in the middle of the image, we can use it to dynamically adjust the threshold based on the resolution
   if(dist1>=thres || dist2>=thres)
   {
@@ -176,9 +226,9 @@ bool parseFrame(const std::string &fileName, Frame* frame)
 /**
  * Given a path to some folder, find the images that contain a number in their name and return them, sorted by that number.
  * */
-std::vector<Frame> getSortedFrames(const std::string &path)
+std::deque<Frame> getSortedFrames(const std::string &path)
 {
-  std::vector<Frame> frames;
+  std::deque<Frame> frames;
   std::error_code error;
   for(std::filesystem::directory_iterator it(path,error), end; !error && it!=end; it.increment(error))
   {
@@ -200,154 +250,376 @@ std::vector<Frame> getSortedFrames(const std::string &path)
 }
 
 /**
- *
- * Convert rotation matrix to Euler angles (x, y, z).
- **/
-void getEulers(const matd_t* Mr, double* eulers)
-{
-  double r20=MATD_EL(Mr,2,0);
-  if(fabs(r20)<1)
-  {
-    eulers[0]=atan2(MATD_EL(Mr,2,1),MATD_EL(Mr,2,2));
-    eulers[1]=asin(-r20);
-    eulers[2]=atan2(MATD_EL(Mr,1,0),MATD_EL(Mr,0,0));
-  }
-  else//gimbal lock
-  {
-    eulers[0]=0;
-    eulers[1]=r20<0 ? M_PI/2 : -M_PI/2;
-    eulers[2]=atan2(-MATD_EL(Mr,0,1),MATD_EL(Mr,1,1));
-  }
-}
-
-/**
- * Attempt to detect the tag with the given id (or any tag, if the id is -1) in the image at 100% scale (50% in quick mode). If this fails, scale the image down twice and attempt to do it again.
- * If it still fails, scale down to quarter the original size and reattempt.
- * Detecting the tag on a lower resolution image is more robust to motion blur, but yields less accurate results.
- *
- * Return the detection, to be freed with apriltag_detection_destroy(), or NULL. Update the output argument, which indicates whether the image had to be rescaled.
+ * Goes through the images of the footage. Can be used from several threads at once.
  * */
-apriltag_detection_t* detectTagRobust(apriltag_detector_t* td, const cv::Mat &img, bool quick, int tagId, bool* blurry)
+class FrameReader
 {
-  image_u8_t im={img.cols, img.rows, (int32_t)img.step, img.data};
-  const int firstDecimate=quick ? 2 : 1;
-  for(int decimate=firstDecimate; decimate<=4; decimate*=2)
+public:
+  FrameReader(Footage &footage, int imreadFlags) : footage(footage), imreadFlags(imreadFlags)
   {
-    td->quad_decimate=decimate;
-    zarray_t* detections=apriltag_detector_detect(td, &im);
-    apriltag_detection_t* found=NULL;
-    for(int i=0; i<zarray_size(detections); i++)
+    if(footage.isVideo)
     {
-      apriltag_detection_t* det;
-      zarray_get(detections,i,&det);
-      if(found==NULL && (tagId==-1 || det->id==tagId))
-      {
-        found=det;
-      }
-      else
-      {
-        apriltag_detection_destroy(det);
-      }
-    }
-    zarray_destroy(detections);
-    if(found!=NULL)
-    {
-      *blurry=decimate!=firstDecimate;
-      return found;
+      video.open(footage.path);
     }
   }
-  return NULL;
-}
 
-/**
- * Owns a detector. Detectors can't be shared between threads, so each thread needs one of these.
- * */
-struct Detector
-{
-  apriltag_family_t* tf=tag36h11_create();
-  apriltag_detector_t* td=apriltag_detector_create();
-  Detector()
+  double fps()
   {
-    apriltag_detector_add_family_bits(td, tf, 1);
-    td->nthreads=1;//we run one detector per core instead, which scales better
+    double fps=footage.isVideo ? video.get(cv::CAP_PROP_FPS) : 0;
+    return fps>0 ? fps : 24;
   }
-  Detector(const Detector&)=delete;
-  ~Detector()
+
+  /** Return the next frame, or NULL at the end. The image is empty if it couldn't be loaded. */
+  Frame* next(cv::Mat &img)
   {
-    apriltag_detector_destroy(td);
-    tag36h11_destroy(tf);
+    Frame* frame;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if(footage.isVideo)
+      {
+        cv::Mat decoded;
+        if(!video.isOpened() || !video.read(decoded))
+        {
+          return NULL;
+        }
+        img=decoded;
+        if(position==footage.frames.size())
+        {
+          Frame added;
+          added.number=(long long)position+1;
+          footage.frames.push_back(added);
+        }
+      }
+      if(position==footage.frames.size())
+      {
+        return NULL;
+      }
+      frame=&footage.frames[position++];//a deque doesn't move its elements when it grows
+    }
+    if(!footage.isVideo)
+    {
+      img=cv::imread(footage.path+frame->name, imreadFlags);
+    }
+    return frame;
   }
+
+private:
+  Footage &footage;
+  int imreadFlags;
+  cv::VideoCapture video;
+  size_t position=0;
+  std::mutex mutex;
 };
 
-FrameResult processFrame(apriltag_detector_t* td, const Settings &settings, const std::string &fileName)
-{
-  FrameResult result;
-  cv::Mat img=cv::imread(settings.path+fileName, cv::IMREAD_GRAYSCALE);
-  if(img.empty())
-  {
-    return result;
-  }
-  result.loaded=true;
-
-  apriltag_detection_t* det=detectTagRobust(td, img, settings.quick, settings.tagId, &result.blurry);
-  if(det==NULL)
-  {
-    return result;
-  }
-  result.found=true;
-
-  double principal[2]={img.cols/2.0, img.rows/2.0};
-  if(settings.estimateF)
-  {
-    result.pixelF=getPixelF(det, principal);
-  }
-  else
-  {
-    apriltag_detection_info_t info={det, settings.tagSize/1000.0, settings.fpx, settings.fpx, principal[0], principal[1]};
-    apriltag_pose_t pose;
-    estimate_tag_pose(&info, &pose);
-    getEulers(pose.R, result.eulers);
-    std::copy(pose.t->data, pose.t->data+3, result.translation);
-    matd_destroy(pose.R);
-    matd_destroy(pose.t);
-  }
-  apriltag_detection_destroy(det);
-  return result;
-}
-
 /**
- * Process all the frames in parallel; the results are in the same order as the frames.
+ * Call the function with the number of the thread, the frame and its image for all frames, in parallel.
  * */
-std::vector<FrameResult> processFrames(const Settings &settings, const std::vector<Frame> &frames)
+void forEachFrame(Footage &footage, int imreadFlags, int threadCount, const char* progress, const std::function<void(int,Frame&,cv::Mat&)> &function)
 {
-  std::vector<FrameResult> results(frames.size());
-  std::atomic<size_t> next{0};
-  size_t done=0;
+  FrameReader reader(footage, imreadFlags);
   std::mutex progressMutex;
-  auto work=[&]()
-  {
-    Detector detector;
-    for(size_t i=next++; i<frames.size(); i=next++)
-    {
-      results[i]=processFrame(detector.td, settings, frames[i].name);
-      std::lock_guard<std::mutex> lock(progressMutex);
-      printf("\rProcessed %zu/%zu files",++done,frames.size());
-      fflush(stdout);
-    }
-  };
+  size_t done=0;
   std::vector<std::thread> threads;
-  //shortcut: at most 8 threads, because each one needs about 230 MB for 4K footage; make it an option if somebody has the memory for more
-  size_t threadCount=std::min<size_t>(std::clamp(std::thread::hardware_concurrency(),1u,8u),frames.size());
-  for(size_t i=0; i<threadCount; i++)
+  for(int i=0; i<threadCount; i++)
   {
-    threads.emplace_back(work);
+    threads.emplace_back([&,i]()
+    {
+      cv::Mat img;
+      while(Frame* frame=reader.next(img))
+      {
+        function(i, *frame, img);
+        std::lock_guard<std::mutex> lock(progressMutex);
+        printf("\r%s %zu images",progress,++done);
+        fflush(stdout);
+      }
+    });
   }
   for(std::thread &thread : threads)
   {
     thread.join();
   }
   printf("\n");
-  return results;
+}
+
+/**
+ *
+ * Convert rotation matrix to Euler angles (x, y, z).
+ **/
+cv::Vec3d getEulers(const cv::Matx33d &R)
+{
+  if(fabs(R(2,0))<1)
+  {
+    return cv::Vec3d(atan2(R(2,1),R(2,2)), asin(-R(2,0)), atan2(R(1,0),R(0,0)));
+  }
+  return cv::Vec3d(0, R(2,0)<0 ? CV_PI/2 : -CV_PI/2, atan2(-R(0,1),R(1,1)));//gimbal lock
+}
+
+/**
+ * The detectors for all threads. They can't be shared, but the tables for decoding the tags can.
+ * */
+class Detectors
+{
+public:
+  explicit Detectors(const Settings &settings) : settings(settings), tf(settings.family->create())
+  {
+    for(int i=0; i<settings.threads; i++)
+    {
+      apriltag_detector_t* td=apriltag_detector_create();
+      apriltag_detector_add_family_bits(td, tf, settings.family->bitsCorrected);
+      td->nthreads=1;//we run one detector per core instead, which scales better
+      detectors.push_back(td);
+    }
+  }
+  Detectors(const Detectors&)=delete;
+  ~Detectors()
+  {
+    for(apriltag_detector_t* td : detectors)
+    {
+      apriltag_detector_destroy(td);
+    }
+    settings.family->destroy(tf);
+  }
+
+  /**
+   * Attempt to detect the tag with the given id (or any tags, if the id is -1) in the image at 100% scale (50% in quick mode). If this fails, scale the image down twice and attempt to do it again.
+   * If it still fails, scale down to quarter the original size and reattempt.
+   * Detecting the tag on a lower resolution image is more robust to motion blur, but yields less accurate results.
+   *
+   * Store the tags in the frame.
+   * */
+  void detect(int thread, const cv::Mat &img, int tagId, Frame &frame)
+  {
+    frame.loaded=!img.empty();
+    if(img.empty())
+    {
+      return;
+    }
+    frame.size=img.size();
+    cv::Mat gray=img;
+    if(img.channels()!=1)
+    {
+      cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+    }
+    image_u8_t im={gray.cols, gray.rows, (int32_t)gray.step, gray.data};
+    apriltag_detector_t* td=detectors[thread];
+    const int firstDecimate=settings.quick ? 2 : 1;
+    for(int decimate=firstDecimate; decimate<=4 && frame.tags.empty(); decimate*=2)
+    {
+      td->quad_decimate=(float)decimate;
+      zarray_t* detections=apriltag_detector_detect(td, &im);
+      for(int i=0; i<zarray_size(detections); i++)
+      {
+        apriltag_detection_t* det;
+        zarray_get(detections,i,&det);
+        //the detections are sorted by id
+        bool isCopy=!frame.tags.empty() && frame.tags.back().id==det->id;
+        Observation tag;
+        tag.id=det->id;
+        const double margin=img.cols/200.0;
+        tag.nearEdge=false;
+        for(int j=0; j<4; j++)
+        {
+          tag.corners[j]=cv::Vec2d(det->p[j][0],det->p[j][1]);
+          tag.nearEdge=tag.nearEdge || det->p[j][0]<margin || det->p[j][1]<margin || det->p[j][0]>img.cols-margin || det->p[j][1]>img.rows-margin;
+        }
+        if((tagId==-1 || det->id==tagId) && !isCopy)
+        {
+          frame.tags.push_back(tag);
+        }
+      }
+      apriltag_detections_destroy(detections);
+      frame.blurry=decimate!=firstDecimate;
+    }
+  }
+
+private:
+  const Settings &settings;
+  apriltag_family_t* tf;
+  std::vector<apriltag_detector_t*> detectors;
+};
+
+/**
+ * Removes the lens distortion from images.
+ * */
+class Undistorter
+{
+public:
+  Undistorter(const Camera &camera, cv::Size size) : size(size)
+  {
+    //for OpenCV, the center of the first pixel is at 0, for AprilTag at 0.5
+    cv::Matx33d K(camera.f,0,camera.cx-0.5, 0,camera.f,camera.cy-0.5, 0,0,1);
+    cv::initUndistortRectifyMap(K, cv::Vec4d(camera.k1,camera.k2,0,0), cv::noArray(), K, size, CV_16SC2, mapX, mapY);
+  }
+
+  /** Images of a different size are left alone. */
+  void apply(cv::Mat &img) const
+  {
+    if(img.size()==size)
+    {
+      cv::Mat undistorted;
+      cv::remap(img, undistorted, mapX, mapY, cv::INTER_CUBIC);
+      img=undistorted;
+    }
+  }
+
+private:
+  cv::Size size;
+  cv::Mat mapX;
+  cv::Mat mapY;
+};
+
+/**
+ * Write the images as a camera without lens distortion would have taken them. Return the path to the first tracked one, or an empty string on failure.
+ * */
+std::string writeUndistorted(Footage &footage, const Undistorter &undistorter, cv::Size size, int threads, long long firstTracked)
+{
+  std::string folder=footage.outputPath("undistorted/");
+  std::error_code error;
+  std::filesystem::create_directories(folder, error);
+  auto getName=[&](const Frame &frame)
+  {
+    if(!frame.name.empty())
+    {
+      return folder+frame.name.substr(0,frame.name.rfind('.'))+".png";
+    }
+    char name[32];
+    snprintf(name,sizeof(name),"%04lld.png",frame.number);
+    return folder+name;
+  };
+
+  std::atomic<bool> failed{false};
+  std::string first;
+  forEachFrame(footage, cv::IMREAD_COLOR|cv::IMREAD_ANYDEPTH, threads, "Undistorted", [&](int, Frame &frame, cv::Mat &img)
+  {
+    if(img.size()!=size)
+    {
+      return;
+    }
+    undistorter.apply(img);
+    std::string name=getName(frame);
+    if(!cv::imwrite(name, img))
+    {
+      failed=true;
+    }
+    if(frame.number==firstTracked)
+    {
+      first=name;
+    }
+  });
+  if(failed)
+  {
+    fprintf(stderr,"ERROR: couldn't write the undistorted images to %s\n",folder.c_str());
+    return "";
+  }
+  return first;
+}
+
+/**
+ * Write a video that shows where the tags are according to the track. Return whether it worked.
+ * */
+bool writePreview(Footage &footage, const Camera &camera, const Undistorter* undistorter, cv::Size size, const TagMap &tags, const CameraPoses &poses, double tagSize)
+{
+  std::string path=footage.outputPath("preview.mp4");
+  double scale=std::min(1.0, 1920.0/std::max(size.width,size.height));
+  cv::Size outputSize(cvRound(size.width*scale/2)*2, cvRound(size.height*scale/2)*2);
+  FrameReader reader(footage, cv::IMREAD_COLOR);
+  cv::VideoWriter writer(path, cv::VideoWriter::fourcc('m','p','4','v'), reader.fps(), outputSize);
+  if(!writer.isOpened())
+  {
+    fprintf(stderr,"ERROR: couldn't write %s\n",path.c_str());
+    return false;
+  }
+
+  const std::vector<cv::Vec3d> corners=tagCorners(tagSize);
+  const int thickness=std::max(1,outputSize.width/640);
+  const cv::Scalar green(0,255,0), yellow(0,255,255), red(0,0,255);
+  cv::Mat img;
+  cv::Mat output;
+  size_t i=0;
+  while(Frame* frame=reader.next(img))
+  {
+    const std::optional<Pose> &pose=poses[i++];
+    if(img.empty())
+    {
+      continue;
+    }
+    if(undistorter!=NULL)
+    {
+      undistorter->apply(img);
+    }
+    cv::resize(img, output, outputSize, 0, 0, cv::INTER_AREA);
+    auto line=[&](const cv::Vec3d &from, const cv::Vec3d &to, const cv::Scalar &color)
+    {
+      std::optional<cv::Vec2d> a=camera.project(*pose*from);
+      std::optional<cv::Vec2d> b=camera.project(*pose*to);
+      if(a && b && cv::norm(*a)<1e5 && cv::norm(*b)<1e5)
+      {
+        cv::line(output, cv::Point2d(*a*scale), cv::Point2d(*b*scale), color, thickness, cv::LINE_AA);
+      }
+    };
+    auto text=[&](const std::string &string, cv::Point position, const cv::Scalar &color)
+    {
+      cv::putText(output, string, position, cv::FONT_HERSHEY_SIMPLEX, 0.6*thickness, cv::Scalar(0,0,0), thickness*3, cv::LINE_AA);
+      cv::putText(output, string, position, cv::FONT_HERSHEY_SIMPLEX, 0.6*thickness, color, thickness, cv::LINE_AA);
+    };
+    if(pose)
+    {
+      //yellow tags are hidden or weren't detected, but this is where they should be
+      for(const std::pair<const int,Pose> &tag : tags)
+      {
+        bool seen=std::any_of(frame->tags.begin(),frame->tags.end(),[&](const Observation &o){return o.id==tag.first;});
+        for(int corner=0; corner<4; corner++)
+        {
+          line(tag.second*corners[corner], tag.second*corners[(corner+1)%4], seen ? green : yellow);
+        }
+        std::optional<cv::Vec2d> center=camera.project(*pose*tag.second.t);
+        if(center && cv::norm(*center)<1e5)
+        {
+          text(std::to_string(tag.first), cv::Point2d(*center*scale), seen ? green : yellow);
+        }
+      }
+      line({0,0,0}, {tagSize,0,0}, red);
+      line({0,0,0}, {0,-tagSize,0}, green);
+      line({0,0,0}, {0,0,-tagSize}, cv::Scalar(255,0,0));
+    }
+    text(std::to_string(frame->number)+(pose ? "" : " NOT TRACKED"), cv::Point(10*thickness,25*thickness), pose ? green : red);
+    writer.write(output);
+  }
+  writer.release();
+  printf("Preview saved to: %s\n",path.c_str());
+  return true;
+}
+
+/**
+ * Write the track in the format our Blender plugin understands. Return whether it worked.
+ * */
+bool writeTrack(const std::string &path, const std::string &firstImage, double fmm, double sensorWidth, double tagSize, const std::deque<Frame> &frames, const CameraPoses &poses)
+{
+  FILE* fptr=fopen(path.c_str(),"w");
+  if(fptr==NULL)
+  {
+    perror(("ERROR: couldn't write "+path).c_str());
+    return false;
+  }
+  fprintf(fptr,"%s\n",firstImage.c_str());
+  fprintf(fptr,"%.6f,%.6f,%.6f,0,0,0,0\n",fmm,sensorWidth,tagSize);//padding for easier import
+  for(size_t i=0; i<frames.size(); i++)
+  {
+    if(poses[i])
+    {
+      cv::Vec3d e=getEulers(poses[i]->R);
+      const cv::Vec3d &t=poses[i]->t;
+      fprintf(fptr,"%lld,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",frames[i].number,e[2],e[1],e[0],t[0],t[1],t[2]);
+    }
+  }
+  bool writeFailed=ferror(fptr);
+  if(fclose(fptr)!=0 || writeFailed)
+  {
+    fprintf(stderr,"ERROR: couldn't write %s, the track is incomplete.\n",path.c_str());
+    return false;
+  }
+  printf("Camera track saved to: %s\n",path.c_str());
+  return true;
 }
 
 /**
@@ -368,62 +640,207 @@ double getPositiveOption(getopt_t* getopt, const char* name)
   return value;
 }
 
+/**
+ * Return whether the tag looks like it was cut off by the edge of the image. In that case, its corners are not where they would be for a square.
+ * */
+bool isCutOff(const Observation &tag, const Camera &camera, double tagSize)
+{
+  if(!tag.nearEdge)
+  {
+    return false;
+  }
+  std::vector<View> view={{0,{tag}}};
+  TagMap single;
+  single[tag.id]=Pose();
+  CameraPoses pose=solvePoses(view, single, camera, tagSize);
+  return !(medianError(view, single, pose, camera, tagSize)<camera.f/2000);
+}
+
+/**
+ * Estimate the focal length and optionally the lens distortion, and print them. Return the exit code.
+ * */
+int estimateLens(std::vector<View> views, int referenceId, bool multiTag, bool distortion, Camera camera, const char* program)
+{
+  double principal[2]={camera.cx, camera.cy};
+  std::vector<double> focalLengths;
+  std::vector<View> singles;//each tag on its own
+  for(View &view : views)
+  {
+    //without knowing the lens, we can't tell if they are cut off
+    view.tags.erase(std::remove_if(view.tags.begin(),view.tags.end(),[](const Observation &tag){return tag.nearEdge;}),view.tags.end());
+    for(const Observation &tag : view.tags)
+    {
+      singles.push_back({view.frame, {tag}});
+      singles.back().tags[0].id=0;
+      double pixelF=getPixelF(tag, principal);
+      if(pixelF>0)
+      {
+        focalLengths.push_back(pixelF);
+      }
+    }
+  }
+  if(!distortion)
+  {
+    if(focalLengths.empty())
+    {
+      fprintf(stderr,"ERROR: couldn't estimate the focal length. Use footage where the tag is seen at an angle, not straight on.\n");
+      return 1;
+    }
+    camera.f=calculateMedian(focalLengths);
+    printf("Focal length estimation complete, based on %zu views of a tag. Best guess: %.2f px. Use %s --path PATH_TO_FOOTAGE --focal-length-pixels %.2f --tag-size TAG_SQUARE_SIZE_IN_MILLIMETERS to track your footage now.\n", focalLengths.size(), camera.f, program, camera.f);
+    return 0;
+  }
+
+  const double tagSize=1;//the size doesn't matter for the lens
+  LensUncertainty uncertainty;
+  double bestError=INFINITY;
+  const Camera unknown=camera;
+  for(double guess : {0.5,0.75,1.0,1.5,2.5,4.0})//from wide-angle to telephoto lenses
+  {
+    Camera candidate=unknown;
+    candidate.f=guess*2*std::max(camera.cx,camera.cy);
+    LensUncertainty candidateUncertainty;
+    TagMap single;
+    single[0]=Pose();
+    CameraPoses poses=solvePoses(singles, single, candidate, tagSize);
+    refineAll(singles, 0, single, poses, candidate, tagSize, &candidateUncertainty);
+    double error=medianError(singles, single, poses, candidate, tagSize);
+    if(error<bestError)
+    {
+      bestError=error;
+      camera=candidate;
+      uncertainty=candidateUncertainty;
+    }
+  }
+  if(multiTag)
+  {
+    TagMap tags=buildTagMap(views, referenceId, camera, tagSize);
+    CameraPoses poses=solvePoses(views, tags, camera, tagSize);
+    refineAll(views, referenceId, tags, poses, camera, tagSize, &uncertainty);
+  }
+  printf("Focal length: %.2f px (+- %.2f)\n",camera.f,uncertainty.f);
+  printf("Distortion: k1 = %.5f (+- %.5f), k2 = %.5f (+- %.5f)\n",camera.k1,uncertainty.k1,camera.k2,uncertainty.k2);
+  if(!(uncertainty.f<0.01*camera.f && uncertainty.k1<0.02))
+  {
+    fprintf(stderr,"ERROR: this is too uncertain to be useful. Use footage where the tag fills a large part of the image, gets close to its corners and is seen from many angles.\n");
+    return 1;
+  }
+  printf("Use %s --path PATH_TO_FOOTAGE --focal-length-pixels %.2f --distortion %.5f,%.5f --undistort --tag-size TAG_SQUARE_SIZE_IN_MILLIMETERS to track your footage now.\n",program,camera.f,camera.k1,camera.k2);
+  return 0;
+}
+
 int main(int argc, char *argv[])
 {
   getopt_t *getopt = getopt_create();
 
   getopt_add_bool(getopt, 'h', "help", 0, "Show this help");
-  getopt_add_string(getopt, 'p', "path", "", "Path to the folder with the source image sequence");
+  getopt_add_string(getopt, 'p', "path", "", "Path to the video, or to the folder with the image sequence");
   getopt_add_double(getopt, 'f', "focal-length-mm", "-1", "Focal length in mm");
   getopt_add_double(getopt, 'F', "focal-length-pixels", "-1", "Focal length in pixels");
   getopt_add_double(getopt, 'w', "sensor-width", "-1", "Camera sensor width in mm");
   getopt_add_double(getopt, 's', "tag-size", "-1", "Tag size (black border, side of the square) in mm");
+  getopt_add_string(getopt, 'a', "family", FAMILIES[0].name, "Tag family");
+  getopt_add_bool(getopt, 'm', "multi-tag", 0, "Track the camera using all tags together. They have to be the same size and must not move relative to each other.");
+  getopt_add_string(getopt, 'd', "distortion", "", "Lens distortion as K1,K2 (the radial distortion coefficients used by OpenCV)");
+  getopt_add_bool(getopt, 'u', "undistort", 0, "Write a copy of the images without the lens distortion and use it as the footage in Blender");
+  getopt_add_bool(getopt, 'v', "preview", 0, "Write a video that shows the tracked tags");
   getopt_add_bool(getopt, 'e', "estimate-focal-length", 0, "Do not track the marker; instead, estimate the camera focal length in pixels from the provided footage.");
+  getopt_add_bool(getopt, 'l', "estimate-lens", 0, "Like --estimate-focal-length, but estimate the lens distortion, too");
   getopt_add_bool(getopt, 'q', "quick", 0, "Speed up the process at the expense of reduced accuracy.");
+  getopt_add_int(getopt, 't', "threads", "0", "Number of threads; the default is one per core, but at most 8");
 
   bool parsed=getopt_parse(getopt, argc, argv, 1);
   if(!parsed || getopt_get_bool(getopt, "help"))
   {
-    printf("Usage: %s --path FOLDER [options]\n", argv[0]);
+    printf("Usage: %s --path FOLDER_OR_VIDEO [options]\n", argv[0]);
     getopt_do_usage(getopt);
     return parsed ? 0 : 1;
   }
 
+  Footage footage;
+  footage.path=getopt_get_string(getopt, "path");
   Settings settings;
-  settings.path=getopt_get_string(getopt, "path");
   settings.quick=getopt_get_bool(getopt, "quick");
-  settings.estimateF=getopt_get_bool(getopt, "estimate-focal-length");
-  settings.tagId=-1;
-  settings.fpx=getPositiveOption(getopt, "focal-length-pixels");
-  settings.tagSize=getPositiveOption(getopt, "tag-size");
+  settings.threads=getopt_get_int(getopt, "threads");
+  std::string familyName=getopt_get_string(getopt, "family");
+  std::string distortion=getopt_get_string(getopt, "distortion");
+  bool multiTag=getopt_get_bool(getopt, "multi-tag");
+  bool undistort=getopt_get_bool(getopt, "undistort");
+  bool preview=getopt_get_bool(getopt, "preview");
+  bool estimateDistortion=getopt_get_bool(getopt, "estimate-lens");
+  bool estimate=estimateDistortion || getopt_get_bool(getopt, "estimate-focal-length");
+  Camera camera;
+  camera.f=getPositiveOption(getopt, "focal-length-pixels");
+  double tagSize=getPositiveOption(getopt, "tag-size");
   double fmm=getPositiveOption(getopt, "focal-length-mm");
   double sensorWidth=getPositiveOption(getopt, "sensor-width");//in mm
+  bool threadsSpecified=getopt_was_specified(getopt, "threads");
   getopt_destroy(getopt);
 
-  if(settings.path.empty())
+  if(threadsSpecified ? settings.threads<1 || settings.threads>1024 : settings.threads!=0)
   {
-    fprintf(stderr,"ERROR: no path specified. Use --path FOLDER to specify the folder with the image sequence. For more options, see --help.\n");
+    fprintf(stderr,"ERROR: --threads has to be between 1 and 1024.\n");
     return 1;
   }
-  if(settings.path.back()!='/' && settings.path.back()!='\\')
+  if(!threadsSpecified)
   {
-    settings.path+="/";
+    //each thread needs about 230 MB for 4K footage
+    settings.threads=(int)std::clamp(std::thread::hardware_concurrency(),1u,8u);
+  }
+  cv::setNumThreads(settings.threads);
+
+  const Family* family=std::find_if(std::begin(FAMILIES),std::end(FAMILIES),[&](const Family &f){return familyName==f.name;});
+  if(family==std::end(FAMILIES))
+  {
+    fprintf(stderr,"ERROR: unknown tag family %s. Use one of:",familyName.c_str());
+    for(const Family &f : FAMILIES)
+    {
+      fprintf(stderr," %s",f.name);
+    }
+    fprintf(stderr,"\n");
+    return 1;
+  }
+  settings.family=family;
+
+  if(!distortion.empty())
+  {
+    char rest;
+    if(sscanf(distortion.c_str(),"%lf,%lf%c",&camera.k1,&camera.k2,&rest)!=2 || !std::isfinite(camera.k1) || !std::isfinite(camera.k2))
+    {
+      fprintf(stderr,"ERROR: --distortion has to be two numbers separated by a comma, like -0.12,0.03\n");
+      return 1;
+    }
+    if(!undistort && !estimate)
+    {
+      printf("INFO: Blender's camera has no lens distortion, so the track won't quite match the footage near the edges. Use --undistort to get matching footage.\n");
+    }
+  }
+  else if(undistort)
+  {
+    fprintf(stderr,"ERROR: --undistort needs the lens distortion (--distortion). To estimate it from your footage, use --estimate-lens.\n");
+    return 1;
   }
 
-  if(!settings.estimateF)
+  if(footage.path.empty())
   {
-    if(fmm==-1 && settings.fpx==-1)
+    fprintf(stderr,"ERROR: no path specified. Use --path to specify a video or a folder with the image sequence. For more options, see --help.\n");
+    return 1;
+  }
+
+  if(!estimate)
+  {
+    if(fmm==-1 && camera.f==-1)
     {
       fprintf(stderr,"ERROR: you need to specify either a pair of focal length in mm (--focal-length-mm) and the sensor width (--sensor-width), or specify the focal length in pixels (--focal-length-pixels).\n");
       fprintf(stderr,"To estimate the focal length from your footage, first run %s --path PATH_TO_FOOTAGE --estimate-focal-length, then rerun it on your desired footage, providing the newly obtained estimate using the parameter --focal-length-pixels.\n",argv[0]);
       return 1;
     }
-    if(fmm!=-1 && settings.fpx==-1 && sensorWidth==-1)
+    if(fmm!=-1 && camera.f==-1 && sensorWidth==-1)
     {
       fprintf(stderr,"ERROR: when providing the focal length in millimeters, you also need to provide the sensor width (using the --sensor-width parameter). You can also use this tool to estimate the focal length in pixels and then use that instead.\n");
       return 1;
     }
-    if(fmm!=-1 && settings.fpx!=-1 && sensorWidth!=-1)
+    if(fmm!=-1 && camera.f!=-1 && sensorWidth!=-1)
     {
       fprintf(stderr,"ERROR: task was overconstrained. You may only specify 2 of the following at the same time: {focal-length-mm, focal-length-pixels, sensor-width}.\n");
       return 1;
@@ -433,119 +850,193 @@ int main(int argc, char *argv[])
       sensorWidth=36;
       printf("INFO: sensor width was not specified, defaulting to %.1f mm.\n", sensorWidth);
     }
-    if(settings.tagSize==-1)
+    if(tagSize==-1)
     {
       printf("WARNING: TAG SIZE UNSPECIFIED. DEFAULTING TO 173mm, but this is only true if your tag was printed at 100%% !!\n");
-      settings.tagSize=173;
+      tagSize=173;
     }
   }
 
-  std::vector<Frame> frames=getSortedFrames(settings.path);
-  if(frames.empty())
+  std::error_code error;
+  footage.isVideo=std::filesystem::is_regular_file(footage.path,error);
+  if(!footage.isVideo)
   {
-    fprintf(stderr,"ERROR: no images found in %s. The file names are expected to contain a number and end with .jpg, .jp2, .jpeg, .png, .bmp or .dib.\n",settings.path.c_str());
-    return 1;
-  }
-  printf("Found %zu images in the specified folder.\n",frames.size());
-
-  //Lock on to the first tag we see, so that the track doesn't jump if other tags are in the shot.
-  std::string firstTracked;
-  double widthPx=0;
-  {
-    Detector detector;
-    for(size_t i=0; i<frames.size() && firstTracked.empty(); i++)
+    if(footage.path.back()!='/' && footage.path.back()!='\\')
     {
-      cv::Mat img=cv::imread(settings.path+frames[i].name, cv::IMREAD_GRAYSCALE);
-      bool blurry;
-      apriltag_detection_t* det=img.empty() ? NULL : detectTagRobust(detector.td, img, settings.quick, -1, &blurry);
-      if(det!=NULL)
+      footage.path+="/";
+    }
+    footage.frames=getSortedFrames(footage.path);
+    if(footage.frames.empty())
+    {
+      fprintf(stderr,"ERROR: no images found in %s. The file names are expected to contain a number and end with .jpg, .jp2, .jpeg, .png, .bmp or .dib.\n",footage.path.c_str());
+      return 1;
+    }
+    printf("Found %zu images in the specified folder.\n",footage.frames.size());
+    settings.threads=(int)std::min<size_t>(settings.threads,footage.frames.size());
+  }
+
+  //Fill the remaining intrinsic parameters of the camera, given the known ones.
+  const bool knowsMm=fmm!=-1;
+  const bool knowsPixels=camera.f!=-1;
+  auto setIntrinsics=[&](cv::Size imageSize)
+  {
+    camera.cx=imageSize.width/2.0;
+    camera.cy=imageSize.height/2.0;
+    if(knowsMm && knowsPixels)
+    {
+      sensorWidth=imageSize.width*fmm/camera.f;
+    }
+    else if(knowsMm)
+    {
+      camera.f=imageSize.width*fmm/sensorWidth;
+    }
+    else
+    {
+      fmm=camera.f*sensorWidth/imageSize.width;
+    }
+  };
+
+  //The first tag we see is the origin of the scene. Without --multi-tag, we lock on to it, so that the track doesn't jump if other tags are in the shot.
+  int referenceId=-1;
+  std::unique_ptr<Undistorter> undistorter;
+  {
+    Detectors detectors(settings);
+    FrameReader reader(footage, cv::IMREAD_GRAYSCALE);
+    cv::Mat img;
+    while(Frame* frame=referenceId==-1 ? reader.next(img) : NULL)
+    {
+      if(!undistorter && !estimate && !distortion.empty() && !img.empty())
       {
-        firstTracked=frames[i].name;
-        widthPx=img.cols;
-        settings.tagId=det->id;
-        apriltag_detection_destroy(det);
+        setIntrinsics(img.size());
+        undistorter=std::make_unique<Undistorter>(camera, img.size());
+      }
+      if(undistorter)
+      {
+        undistorter->apply(img);//the tags are found more precisely if their edges are straight
+      }
+      detectors.detect(0, img, -1, *frame);
+      if(!frame->tags.empty())
+      {
+        referenceId=frame->tags[0].id;
       }
     }
-  }
-  if(firstTracked.empty())
-  {
-    fprintf(stderr,"ERROR: no tag was found in any of the images.\n");
-    return 1;
-  }
-  printf("Tracking the tag with id %d.\n",settings.tagId);
+    if(footage.frames.empty())
+    {
+      fprintf(stderr,"ERROR: couldn't read the video %s\n",footage.path.c_str());
+      return 1;
+    }
+    if(referenceId==-1)
+    {
+      fprintf(stderr,"ERROR: no tag was found in any of the images.\n");
+      return 1;
+    }
 
-  if(fmm!=-1 && settings.fpx!=-1)
-  {
-    sensorWidth=widthPx*fmm/settings.fpx;
-  }
-  else if(fmm!=-1)
-  {
-    settings.fpx=widthPx*fmm/sensorWidth;
-  }
-  else
-  {
-    fmm=settings.fpx*sensorWidth/widthPx;
+    forEachFrame(footage, cv::IMREAD_GRAYSCALE, settings.threads, "Processed", [&](int thread, Frame &frame, cv::Mat &image)
+    {
+      frame.tags.clear();
+      if(undistorter)
+      {
+        undistorter->apply(image);
+      }
+      detectors.detect(thread, image, multiTag ? -1 : referenceId, frame);
+    });
   }
 
-  std::vector<FrameResult> results=processFrames(settings, frames);
+  std::deque<Frame> &frames=footage.frames;
+  const Frame &first=*std::find_if(frames.begin(),frames.end(),[](const Frame &frame){return !frame.tags.empty();});
+  const cv::Size size=first.size;
   size_t found=0;
   size_t blurry=0;
-  std::vector<double> focalLengths;
-  for(size_t i=0; i<frames.size(); i++)
+  std::vector<View> views;
+  for(Frame &frame : frames)
   {
-    if(!results[i].found)
+    if(frame.loaded && frame.size!=size)
     {
-      printf("%s %s%s\n", results[i].loaded ? "No tag detected on frame" : "Couldn't load", settings.path.c_str(), frames[i].name.c_str());
-      continue;
+      printf("Skipping frame %lld, because the size of the image is different\n",frame.number);
+      frame.tags.clear();
     }
-    found++;
-    blurry+=results[i].blurry;
-    if(results[i].pixelF>0)
+    else if(frame.tags.empty())
     {
-      focalLengths.push_back(results[i].pixelF);
+      printf("%s frame %lld%s%s\n", frame.loaded ? "No tag detected on" : "Couldn't load", frame.number, frame.name.empty() ? "" : ": ", frame.name.c_str());
     }
+    else
+    {
+      found++;
+      blurry+=frame.blurry;
+    }
+    views.push_back({frame.number, frame.tags});
   }
   printf("The tag was found in %zu/%zu images, %zu of which are blurry (?).\n",found,frames.size(),blurry);
 
-  if(settings.estimateF)
+  setIntrinsics(size);
+  if(estimate)
   {
-    if(focalLengths.empty())
+    return estimateLens(views, referenceId, multiTag, estimateDistortion, camera, argv[0]);
+  }
+  camera.k1=0;//the images were undistorted before looking for tags
+  camera.k2=0;
+
+  const double tagSizeMeters=tagSize/1000;
+  for(View &view : views)
+  {
+    view.tags.erase(std::remove_if(view.tags.begin(),view.tags.end(),[&](const Observation &tag){return isCutOff(tag, camera, tagSizeMeters);}),view.tags.end());
+  }
+  TagMap tags;
+  tags[referenceId]=Pose();
+  if(multiTag)
+  {
+    tags=buildTagMap(views, referenceId, camera, tagSizeMeters);
+    std::map<int,size_t> unplaced;
+    for(const View &view : views)
     {
-      fprintf(stderr,"ERROR: couldn't estimate the focal length. Use footage where the tag is seen at an angle, not straight on.\n");
+      for(const Observation &tag : view.tags)
+      {
+        if(!tags.count(tag.id))
+        {
+          unplaced[tag.id]++;
+        }
+      }
+    }
+    for(const std::pair<const int,size_t> &tag : unplaced)
+    {
+      printf("WARNING: ignoring tag %d, seen in %zu images. It either isn't seen together with the others, moves, or has a different size.\n",tag.first,tag.second);
+    }
+  }
+  int flipsAvoided;
+  CameraPoses poses=solvePoses(views, tags, camera, tagSizeMeters, &flipsAvoided);
+  refineAll(views, referenceId, tags, poses, camera, tagSizeMeters);
+  size_t tracked=std::count_if(poses.begin(),poses.end(),[](const std::optional<Pose> &pose){return pose.has_value();});
+  if(tracked==0)
+  {
+    fprintf(stderr,"ERROR: the camera couldn't be tracked in any of the images, because the tag is always cut off.\n");
+    return 1;
+  }
+  printf("The camera was tracked in %zu/%zu images.\n",tracked,frames.size());
+  printf("Tracked %zu tag%s; tag %d is the origin of the scene.\n",tags.size(),tags.size()==1 ? "" : "s",referenceId);
+  printf("Typical error: %.2f px\n",medianError(views, tags, poses, camera, tagSizeMeters));
+  if(flipsAvoided>0)
+  {
+    printf("Prevented the tag from flipping in %d images.\n",flipsAvoided);
+  }
+
+  std::string firstImage=footage.isVideo ? footage.path : footage.path+first.name;
+  if(undistort)
+  {
+    firstImage=writeUndistorted(footage, *undistorter, size, settings.threads, first.number);
+    if(firstImage.empty())
+    {
       return 1;
     }
-    double med=calculateMedian(focalLengths);
-    printf("Focal length estimation complete, based on %zu images. Best guess: %.2f px. Use %s --path PATH_TO_FOOTAGE --focal-length-pixels %.2f --tag-size TAG_SQUARE_SIZE_IN_MILLIMETERS to track your footage now.\n", focalLengths.size(), med, argv[0], med);
-    return 0;
   }
-
-  std::string trackPath=settings.path+"track.txt";
-  FILE* fptr=fopen(trackPath.c_str(),"w");
-  if(fptr==NULL)
+  if(!writeTrack(footage.outputPath("track.txt"), firstImage, fmm, sensorWidth, tagSize, frames, poses))
   {
-    perror(("ERROR: couldn't write "+trackPath).c_str());
     return 1;
   }
-  fprintf(fptr,"%s%s\n",settings.path.c_str(),firstTracked.c_str());
-  fprintf(fptr,"%.6f,%.6f,%.6f,0,0,0,0\n",fmm,sensorWidth,settings.tagSize);//padding for easier import
-  for(size_t i=0; i<frames.size(); i++)
+  if(preview && !writePreview(footage, camera, undistorter.get(), size, tags, poses, tagSizeMeters))
   {
-    if(results[i].found)
-    {
-      const double* e=results[i].eulers;
-      const double* t=results[i].translation;
-      fprintf(fptr,"%lld,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f\n",frames[i].number,e[2],e[1],e[0],t[0],t[1],t[2]);
-    }
-  }
-  bool writeFailed=ferror(fptr);
-  if(fclose(fptr)!=0 || writeFailed)
-  {
-    fprintf(stderr,"ERROR: couldn't write %s, the track is incomplete.\n",trackPath.c_str());
     return 1;
   }
-
-  printf("Focal length: %.2f mm (%.2f px); sensor width: %.2f mm\n",fmm,settings.fpx,sensorWidth);
-  printf("Camera track saved to: %s\n",trackPath.c_str());
+  printf("Focal length: %.2f mm (%.2f px); sensor width: %.2f mm\n",fmm,camera.f,sensorWidth);
   printf("Open Blender and go to File -> Import -> AprilTools tracking data (install the plugin if you haven't already) to import the tracking data.\n");
   return 0;
 }
