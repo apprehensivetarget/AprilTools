@@ -12,7 +12,7 @@ Print out one of the pages of the pdf files in the ./bin/ directory;
 Shoot the footage with this printed out page in frame (you can cut out just the tag along the dotted line)
 Convert this footage to a sequence of .png or .jpg files (you can use Blender for this)
 
-  Install the .py plugin located in ./bin/ into your Blender 2.80 (Inside Blender: Edit/Preferences/Addons/Install...) then go in the bin folder, right click on the folder (not on any file, just on empty space), select "Run command prompt here". Inside the command prompt, you can run (by typing it in and then pressing enter):
+  Install the .py plugin located in ./bin/ into your Blender 2.80 or newer (Inside Blender: Edit/Preferences/Addons/Install...) then go in the bin folder, right click on the folder (not on any file, just on empty space), select "Run command prompt here". Inside the command prompt, you can run (by typing it in and then pressing enter):
   
 ```
 apriltools.exe --path "PATH_TO_THE_FOLDER_WITH_THE_IMAGE_SEQUENCE_INSIDE" --focal-length-mm FOCAL_LENGTH_IN_MILLIMETERS --sensor-width SENSOR_WIDTH_IN_MILLIMETERS
@@ -22,6 +22,12 @@ That is, for example
 ```
 apriltools.exe --path "C:/myFootage/" --focal-length-mm 35.00 --sensor-width 36.00
 ```
+Add `--tag-size SIZE_IN_MILLIMETERS` to get the scale of the scene right. Measure the side of the black square on your print; without this option, 173 mm is assumed, which is only true if you printed the page at 100%.
+
+If several tags are visible, the one with the lowest id in the first frame that has a tag is tracked.
+
+Note: the prebuilt `apriltools.exe` is older than the source code. It tracks the lowest visible id in each image separately, and takes the frame number from the first number in the file name instead of the last one. Build from source to get the current version.
+
 If you don't know the focal length of your camera in mm and the sensor width, you can instead provide the focal length in pixels by running
 ```
 apriltools.exe --path "PATH_TO_THE_FOLDER_WITH_THE_IMAGE_SEQUENCE_INSIDE" --focal-length-pixels FOCAL_LENGTH_IN_PIXELS
@@ -41,16 +47,14 @@ apriltools.exe --path "C:/myFootage/"  --estimate-focal-length
 ```
 This will NOT track the footage, but instead it will calculate the focal length in pixels, allowing you to use this info to track your footage.
 
-Having installed the plugin into Blender, you can go to File->Import->Import AprilTools tracking data (inside Blender).
+Having installed the plugin into Blender, you can go to File->Import->AprilTools tracking data (inside Blender, in Object Mode). This replaces the objects called "Camera" and "marker", if there are any.
 You then need to choose whether you want the tracking data to be interpreted as a tag being static and the camera orbiting around it (default), or whether you want the camera to be static and the tag to move.
 
 The tracking data will be located in the folder your footage is in. 
-Optionally, you can now right-click the camera and on the right Blender panel go to Context:Object data->Background Images; there you click on Add Image, then on "Movie Clip" , "Open clip" and you select your footage (hit "a" to select all).
-
-The importer will generate a sequence of keyframes for the camera or the tag, based on what you selected as a target. In some cases, this sequence can be off by a single frame with respect to the actual footage. To fix this, select the keyframes and hit "g" to move them around, until you see the marker Blender object match up with the tag on the video.
+The importer will generate a keyframe for the camera or the tag for each tracked image, and show the footage as the background of the camera. The image with number N in its name ends up on frame N.
 
 ## Building
-Make sure you have cmake and opencv installed.
+Make sure you have cmake (3.16 or newer) and opencv installed.
 
 For MacOS, with homebrew:
 ```
@@ -67,7 +71,7 @@ For Arch Linux:
 sudo pacman -Syu cmake opencv
 ```
 
-Make sure that you clone reqursively:
+Make sure that you clone recursively:
 ```
 git clone --recursive https://github.com/thegoodhen/AprilTools
 cd AprilTools
@@ -75,10 +79,15 @@ cd AprilTools
 
 Now to compile, from the source directory run the following:
 ```
-mkdir build
-cd build
-cmake ..
-make
+cmake -B build
+cmake --build build
+```
+This creates `build/apriltools`, which takes the same options as `apriltools.exe` above. If you cloned without `--recursive`, run `git submodule update --init` first.
+
+To check that everything works:
+```
+python3 tests/test_tracker.py build/apriltools
+blender -b --factory-startup --python-exit-code 1 --python tests/test_import.py
 ```
 
 ## Donations

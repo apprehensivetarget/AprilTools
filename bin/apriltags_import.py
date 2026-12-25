@@ -1,144 +1,109 @@
+import os
+import re
+
 import bpy
-import numpy as np
-from mathutils import Euler
+from bpy.props import EnumProperty, StringProperty
+from bpy.types import Operator
+from bpy_extras.io_utils import ImportHelper
 from mathutils import Matrix
-bl_info = {"name": "Import AprilTools tracking data", "category": "Import-Export", "blender":(2,80,0)}
+
+bl_info = {
+    "name": "Import AprilTools tracking data",
+    "location": "File > Import",
+    "category": "Import-Export",
+    "version": (1, 1, 0),
+    "blender": (2, 80, 0),
+}
 
 
+def read_track(filepath):
+    """Return the path to the first image, (focal length, sensor width, tag size) in mm, and the tracked frames."""
+    with open(filepath, encoding="utf-8", errors="replace") as f:
+        first_image = f.readline().strip()
+        rows = [[float(value) for value in line.split(",")] for line in f if line.strip()]
+    if len(rows) < 2 or any(len(row) != 7 for row in rows):
+        raise ValueError("expected the camera settings and at least one tracked frame")
 
-def loadSequence(theCam, thePath, frameCount):
-    frameCount=int(frameCount)
-    #cam = bpy.context.scene.camera
-    #filepath = r"L:\personal\tracker\realFootage4\00000.png"
-    seq = bpy.data.images.load(thePath)
-    seq.source = 'SEQUENCE'
-    theCam.data.show_background_images = True
-    bpy.context.scene.frame_end=frameCount
-    #theCam.data.frame_duration=frameCount
-    bg = theCam.data.background_images.new()
-    bg.image = seq
-    setTrackLen(theCam,frameCount)
-    
-    
-def setTrackLen(theCam, frameCount):
-    bg = theCam.data.background_images[0]
-    #seq.frame_end=frameCount
-    bg.image_user.frame_duration=frameCount
-    bpy.context.scene.frame_end=frameCount
+    # The recorded path is wrong if it was relative or the footage was moved; the track is saved next to the footage.
+    if not os.path.isabs(first_image) or not os.path.exists(first_image):
+        first_image = os.path.join(os.path.dirname(filepath), re.split(r"[\\/]", first_image)[-1])
+    return first_image, rows[0][:3], rows[1:]
 
 
-def read_some_data(context, filepath, type):
-    print("Importing Apriltools data..")
-    bpy.context.scene.unit_settings.system='METRIC'
-    #f = open(filepath, 'r', encoding='utf-8')
-    #data = f.read()
-    #f.close()
-    #track=np.genfromtxt(filepath, delimiter=',')
-    print(type)
-    
-    f=open(filepath)
-    firstImage=f.readline()
-    firstImage=firstImage.rstrip()
-    print(firstImage)
-    f.close();
-    
-    track=np.genfromtxt(filepath, delimiter=',',skip_header=1)
-        
-        
-    cam=bpy.data.objects.get("Camera")
-    marker=bpy.data.objects.get("marker")
-
-    if marker is not None:#marker already exists
-        bpy.ops.object.delete({"selected_objects":[marker]})
-        
-    if cam is not None:#camera already exists
-        bpy.ops.object.delete({"selected_objects":[cam]})
+def tag_matrix(row):
+    """Convert a tracked frame to the pose of the tag relative to the camera, in Blender's coordinates."""
+    rz, ry, rx, x, y, z = row[1:]
+    # AprilTags' camera looks along +Z with Y down, Blender's looks along -Z with Y up.
+    return (Matrix.Translation((x, -y, -z))
+            @ Matrix.Rotation(-rz, 4, 'Z')
+            @ Matrix.Rotation(-ry, 4, 'Y')
+            @ Matrix.Rotation(rx, 4, 'X'))
 
 
-    bpy.ops.mesh.primitive_plane_add(size=1,enter_editmode=False,location=(0,0,0))
-    bpy.context.active_object.name = 'marker'
-    marker=bpy.data.objects['marker']
+def replace_object(name, add_operator, **kwargs):
+    old = bpy.data.objects.get(name)
+    if old is not None:
+        bpy.data.objects.remove(old)
+    add_operator(enter_editmode=False, location=(0, 0, 0), rotation=(0, 0, 0), **kwargs)
+    obj = bpy.context.active_object
+    obj.name = name
+    return obj
 
-    bpy.ops.object.camera_add(enter_editmode=False,location=(0,0,0),rotation=(0,0,0))
-    bpy.context.active_object.name = 'Camera'
-    cam=bpy.data.objects['Camera']
-    
-    loadSequence(cam,firstImage,track[len(track)-1, 0])
 
-  
+def import_track(operator, context, filepath, target):
+    # Read everything first, so that a bad file doesn't cost the user their camera.
+    try:
+        first_image, (focal_length, sensor_width, tag_size), track = read_track(filepath)
+    except (OSError, ValueError) as e:
+        operator.report({'ERROR'}, "Not a valid AprilTools track: %s" % e)
+        return {'CANCELLED'}
 
-    cf=0
-    firstLine=True
-    fmm=-1
-    sensor_width=-1
-    tagSize=-1
+    first_frame = int(track[0][0])
+    last_frame = int(track[-1][0])
+    scene = context.scene
+    scene.unit_settings.system = 'METRIC'
+    scene.frame_start = first_frame
+    scene.frame_end = last_frame
 
-    for line in track:
-        print(line)
-        if firstLine:
-            fmm=line[0]
-            sensor_width=line[1]
-            tagSize=line[2]
-            firstLine=False
-            continue
-                
-        
-        cf=line[0]
-        the_rot_wrong=line[1:4]
-        the_rot=np.copy(the_rot_wrong)
-        #print("slepice")
-        #print(the_rot)
-        the_rot[0]=the_rot_wrong[2]
-        the_rot[2]=the_rot_wrong[0]
-        
-        print(the_rot)
-        #the_rot[0]=-the_rot[0]
-        the_rot[1]=-the_rot[1]
-        the_rot[2]=-the_rot[2]
-        
-        the_loc=line[4:7]
-        the_loc[1]=-the_loc[1]
-        the_loc[2]=-the_loc[2]
-        
-        Rx=Matrix.Rotation(the_rot[0],4,'X')
-        Ry=Matrix.Rotation(the_rot[1],4,'Y')
-        Rz=Matrix.Rotation(the_rot[2],4,'Z')
-        Txyz=Matrix.Translation(tuple(the_loc))
-        
-        Mt=(Txyz@Rz@Ry@Rx)
-        if (type == 'MOVING_CAM'):
-            obj=cam
-            Mt.invert()
-        else: 
-            obj=marker
-            
-        obj.matrix_world=Mt
-            
-        #obj.rotation_euler=Euler(tuple(the_rot),'XYZ')
-        #obj.location=tuple(the_loc)
-        obj.keyframe_insert(data_path='rotation_euler',frame=cf-1)
-        obj.keyframe_insert(data_path='location',frame=cf-1)
-        
-    cam=bpy.data.objects['Camera']
-    marker=bpy.data.objects['marker']
-    cam.data.lens=fmm
-    cam.data.sensor_width=sensor_width
-    marker.dimensions=[tagSize/1000,tagSize/1000,0.01]
+    marker = replace_object("marker", bpy.ops.mesh.primitive_plane_add, size=1)
+    marker.scale = (tag_size / 1000, tag_size / 1000, 1)
+    cam = replace_object("Camera", bpy.ops.object.camera_add)
+    cam.data.lens = focal_length
+    cam.data.sensor_width = sensor_width
+    if scene.camera is None:
+        scene.camera = cam
 
+    obj = cam if target == 'MOVING_CAM' else marker
+    for row in track:
+        pose = tag_matrix(row)
+        if target == 'MOVING_CAM':
+            pose.invert()
+        # Staying close to the previous angles avoids 360 degree spins between two frames.
+        obj.rotation_euler = pose.to_euler('XYZ', obj.rotation_euler)
+        obj.location = pose.translation
+        obj.keyframe_insert(data_path='rotation_euler', frame=row[0])
+        obj.keyframe_insert(data_path='location', frame=row[0])
+
+    try:
+        image = bpy.data.images.load(first_image)
+    except RuntimeError as e:
+        operator.report({'WARNING'}, "The track was imported, but the footage couldn't be loaded: %s" % e)
+        return {'FINISHED'}
+    image.source = 'SEQUENCE'
+    cam.data.show_background_images = True
+    background = cam.data.background_images.new()
+    background.image = image
+    # Show image number N on frame N, where its keyframe is.
+    background.image_user.frame_start = 1
+    background.image_user.frame_duration = last_frame
     return {'FINISHED'}
 
 
-# ImportHelper is a helper class, defines filename and
-# invoke() function which calls the file selector.
-from bpy_extras.io_utils import ImportHelper
-from bpy.props import StringProperty, BoolProperty, EnumProperty
-from bpy.types import Operator
-
-
 class ImportMovement(Operator, ImportHelper):
-    """This appears in the tooltip of the operator and in the generated docs"""
-    bl_idname = "import_test.some_data"  # important since its how bpy.ops.import_test.some_data is constructed
+    """Import the movement tracked by AprilTools, replacing the objects named Camera and marker"""
+    bl_idname = "import_test.some_data"
     bl_label = "Import AprilTools camera tracking data"
+    bl_options = {'UNDO'}
 
     # ImportHelper mixin class uses this
     filename_ext = ".txt"
@@ -148,14 +113,6 @@ class ImportMovement(Operator, ImportHelper):
         options={'HIDDEN'},
         maxlen=255,  # Max internal buffer length, longer would be clamped.
     )
-
-    # List of operator properties, the attributes will be assigned
-    # to the class instance from the operator settings before calling.
-    #use_setting: BoolProperty(
-    #    name="Example Boolean",
-    #    description="Example Tooltip",
-    #    default=True,
-    #)
 
     type: EnumProperty(
         name="Movement target",
@@ -167,13 +124,16 @@ class ImportMovement(Operator, ImportHelper):
         default='MOVING_CAM',
     )
 
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
     def execute(self, context):
-        return read_some_data(context, self.filepath, self.type)
+        return import_track(self, context, self.filepath, self.type)
 
 
-# Only needed if you want to add into a dynamic menu
 def menu_func_import(self, context):
-    self.layout.operator(ImportMovement.bl_idname, text="Apriltools tracking data")
+    self.layout.operator(ImportMovement.bl_idname, text="AprilTools tracking data")
 
 
 def register():
@@ -182,12 +142,9 @@ def register():
 
 
 def unregister():
-    bpy.utils.unregister_class(ImportMovement)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+    bpy.utils.unregister_class(ImportMovement)
 
 
 if __name__ == "__main__":
     register()
-
-    # test call
-    bpy.ops.import_test.some_data('INVOKE_DEFAULT')
