@@ -69,7 +69,9 @@ jobs:
           if [ "${{ matrix.name }}" = macos ]; then
             dylibbundler -od -b -x package/apriltools -d package/libs -p @executable_path/libs
             # it has to work without Homebrew
-            ! otool -L package/apriltools package/libs/*.dylib | grep -E '^\s+(/opt/homebrew|/usr/local|@rpath)'
+            if otool -L package/apriltools package/libs/*.dylib | grep -E '^[[:space:]]+(/opt/homebrew|/usr/local|@rpath)'; then
+              exit 1
+            fi
             package/apriltools --path testAnim --focal-length-mm 35 --sensor-width 36 --tag-size 173
           fi
       - uses: actions/upload-artifact@v4
