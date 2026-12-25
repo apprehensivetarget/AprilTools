@@ -1,6 +1,7 @@
 #include "solver.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <set>
 
@@ -397,6 +398,7 @@ void refineAll(const std::vector<View> &views, int referenceId, TagMap &tags, Ca
       for(const Observation &seen : views[v].tags)
       {
         TagMap::const_iterator tag=tags.find(seen.id);
+        const int tagColumn=tag==tags.end() || seen.id==referenceId ? -1 : column[seen.id];
         for(int i=0; tag!=tags.end() && i<4; i++)
         {
           Residual r;
@@ -406,18 +408,14 @@ void refineAll(const std::vector<View> &views, int referenceId, TagMap &tags, Ca
           }
           H+=r.weight*(r.byCamera.t()*r.byCamera);
           system.g+=r.weight*(r.byCamera.t()*r.error);
-          cv::Mat_<double> J=cv::Mat_<double>::zeros(2,lensSize+6);
-          int used=lensSize;
-          if(lensSize>0)
+          cv::Matx<double,2,LENS_PARAMETERS+6> J;
+          const int used=lensSize+(tagColumn!=-1 ? 6 : 0);
+          for(int a=0; a<used; a++)
           {
-            cv::Mat(r.byLens).copyTo(J.colRange(0,lensSize));
-          }
-          int tagColumn=0;
-          if(seen.id!=referenceId)
-          {
-            tagColumn=column[seen.id];
-            cv::Mat(r.byTag).copyTo(J.colRange(lensSize,lensSize+6));
-            used+=6;
+            for(int row=0; row<2; row++)
+            {
+              J(row,a)=a<lensSize ? r.byLens(row,a) : r.byTag(row,a-lensSize);
+            }
           }
           for(int a=0; a<used; a++)
           {
@@ -632,6 +630,7 @@ TagMap buildTagMap(const std::vector<View> &allViews, int referenceId, const Cam
     }
     std::vector<const View*> judges=pickEvenly(shared[id],20);
     std::vector<double> costs(suggestions.size());
+    std::atomic<double> lowest{INFINITY};
     cv::parallel_for_(cv::Range(0,(int)suggestions.size()),[&](const cv::Range &range)
     {
       for(int i=range.start; i<range.end; i++)
@@ -642,7 +641,13 @@ TagMap buildTagMap(const std::vector<View> &allViews, int referenceId, const Cam
         {
           std::vector<Candidate> candidates=solveView(camera, extended, *view, corners);
           costs[i]+=candidates.empty() ? 1e9 : candidates[0].cost;
+          if(costs[i]>lowest)
+          {
+            break;//most suggestions are wrong, which shows after a few views
+          }
         }
+        double previous=lowest;
+        while(costs[i]<previous && !lowest.compare_exchange_weak(previous,costs[i])) {}
       }
     });
     if(suggestions.empty())

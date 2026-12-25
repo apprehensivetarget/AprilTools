@@ -110,6 +110,7 @@ struct Frame
   bool blurry=false;//the tag was only found after scaling the image down
   cv::Size size;
   std::vector<Observation> tags;
+  size_t index=0;//position in the footage
 };
 
 struct Footage
@@ -247,6 +248,10 @@ std::deque<Frame> getSortedFrames(const std::string &path)
   {
     return a.number!=b.number ? a.number<b.number : a.name<b.name;
   });
+  for(size_t i=0; i<frames.size(); i++)
+  {
+    frames[i].index=i;
+  }
   return frames;
 }
 
@@ -264,44 +269,62 @@ public:
     }
   }
 
+  /** Continue with the frame at this position, which has to be one that was already read. */
+  void restartAt(size_t newPosition)
+  {
+    position=newPosition;
+    if(footage.isVideo)
+    {
+      video.open(footage.path);
+      for(size_t i=0; i<position; i++)
+      {
+        video.grab();
+      }
+    }
+  }
+
   double fps()
   {
     double fps=footage.isVideo ? video.get(cv::CAP_PROP_FPS) : 0;
     return fps>0 ? fps : 24;
   }
 
-  /** Return the next frame, or NULL at the end. The image is empty if it couldn't be loaded. */
-  Frame* next(cv::Mat &img)
+  /** Get up to the given number of consecutive frames, or none at the end. For a video, this includes their images. */
+  void next(size_t count, std::vector<Frame*> &frames, std::vector<cv::Mat> &images)
   {
-    Frame* frame;
+    frames.clear();
+    images.clear();
+    std::lock_guard<std::mutex> lock(mutex);
+    while(frames.size()<count)
     {
-      std::lock_guard<std::mutex> lock(mutex);
       if(footage.isVideo)
       {
-        cv::Mat decoded;
-        if(!video.isOpened() || !video.read(decoded))
+        cv::Mat img;
+        if(!video.isOpened() || !video.read(img))
         {
-          return NULL;
+          return;
         }
-        img=decoded;
+        images.push_back(img);
         if(position==footage.frames.size())
         {
           Frame added;
           added.number=(long long)position+1;
+          added.index=position;
           footage.frames.push_back(added);
         }
       }
       if(position==footage.frames.size())
       {
-        return NULL;
+        return;
       }
-      frame=&footage.frames[position++];//a deque doesn't move its elements when it grows
+      frames.push_back(&footage.frames[position++]);//a deque doesn't move its elements when it grows
     }
-    if(!footage.isVideo)
-    {
-      img=cv::imread(footage.path+frame->name, imreadFlags);
-    }
-    return frame;
+  }
+
+  /** Return the image of a frame from next(). It is empty if it couldn't be loaded. */
+  cv::Mat load(size_t i, const std::vector<Frame*> &frames, const std::vector<cv::Mat> &images) const
+  {
+    return footage.isVideo ? images[i] : cv::imread(footage.path+frames[i]->name, imreadFlags);
   }
 
 private:
@@ -313,11 +336,11 @@ private:
 };
 
 /**
- * Call the function with the number of the thread, the frame and its image for all frames, in parallel.
+ * Call the function for all remaining frames, in parallel. Its arguments are the number of the thread, the frame, its image, and the previous frame if this thread has just processed it, or NULL.
+ * Each thread takes blockSize consecutive frames at once. If stop is given, don't start with more frames once it is set.
  * */
-void forEachFrame(Footage &footage, int imreadFlags, int threadCount, const char* progress, const std::function<void(int,Frame&,cv::Mat&)> &function)
+void forEachFrame(FrameReader &reader, int threadCount, size_t blockSize, const char* progress, const std::function<void(int,Frame&,cv::Mat&,const Frame*)> &function, const std::atomic<bool>* stop=NULL)
 {
-  FrameReader reader(footage, imreadFlags);
   std::mutex progressMutex;
   size_t done=0;
   std::vector<std::thread> threads;
@@ -325,13 +348,23 @@ void forEachFrame(Footage &footage, int imreadFlags, int threadCount, const char
   {
     threads.emplace_back([&,i]()
     {
-      cv::Mat img;
-      while(Frame* frame=reader.next(img))
+      std::vector<Frame*> frames;
+      std::vector<cv::Mat> images;
+      while(stop==NULL || !*stop)
       {
-        function(i, *frame, img);
-        std::lock_guard<std::mutex> lock(progressMutex);
-        printf("\r%s %zu images",progress,++done);
-        fflush(stdout);
+        reader.next(blockSize, frames, images);
+        if(frames.empty())
+        {
+          return;
+        }
+        for(size_t j=0; j<frames.size(); j++)
+        {
+          cv::Mat img=reader.load(j, frames, images);
+          function(i, *frames[j], img, j>0 ? frames[j-1] : NULL);
+          std::lock_guard<std::mutex> lock(progressMutex);
+          printf("\r%s %zu images",progress,++done);
+          fflush(stdout);
+        }
       }
     });
   }
@@ -341,6 +374,47 @@ void forEachFrame(Footage &footage, int imreadFlags, int threadCount, const char
   }
   printf("\n");
 }
+
+/**
+ * Removes the lens distortion from images.
+ * */
+class Undistorter
+{
+public:
+  Undistorter(const Camera &camera, cv::Size size) : size(size)
+  {
+    //for OpenCV, the center of the first pixel is at 0, for AprilTag at 0.5
+    cv::Matx33d K(camera.f,0,camera.cx-0.5, 0,camera.f,camera.cy-0.5, 0,0,1);
+    cv::initUndistortRectifyMap(K, cv::Vec4d(camera.k1,camera.k2,0,0), cv::noArray(), K, size, CV_16SC2, mapX, mapY);
+  }
+
+  bool fits(const cv::Mat &img) const
+  {
+    return img.size()==size;
+  }
+
+  /** Images of a different size are left alone. */
+  void apply(cv::Mat &img) const
+  {
+    if(fits(img))
+    {
+      img=getPart(img, cv::Rect(cv::Point(),size));
+    }
+  }
+
+  /** Return a part of the undistorted version of an image, which has to be of the right size. */
+  cv::Mat getPart(const cv::Mat &img, const cv::Rect &area) const
+  {
+    cv::Mat undistorted;
+    cv::remap(img, undistorted, mapX(area), mapY(area), cv::INTER_CUBIC);
+    return undistorted;
+  }
+
+private:
+  cv::Size size;
+  cv::Mat mapX;
+  cv::Mat mapY;
+};
 
 /**
  *
@@ -382,13 +456,12 @@ public:
   }
 
   /**
-   * Attempt to detect the tag with the given id (or any tags, if the id is -1) in the image at 100% scale (50% in quick mode). If this fails, scale the image down twice and attempt to do it again.
-   * If it still fails, scale down to quarter the original size and reattempt.
-   * Detecting the tag on a lower resolution image is more robust to motion blur, but yields less accurate results.
+   * Find the tag with the given id (or all tags, if the id is -1) and store it in the frame. The undistorter is optional.
+   * If the previous frame is given, look around the tags in there first. If thorough, search the whole image in full resolution.
    *
-   * Store the tags in the frame.
+   * Blurry tags can't be found in full resolution, but in a smaller version of the image. This yields less accurate results.
    * */
-  void detect(int thread, const cv::Mat &img, int tagId, Frame &frame)
+  void detect(int thread, const cv::Mat &img, const Undistorter* undistorter, int tagId, const Frame* previous, bool thorough, Frame &frame)
   {
     frame.loaded=!img.empty();
     if(img.empty())
@@ -396,84 +469,212 @@ public:
       return;
     }
     frame.size=img.size();
-    cv::Mat gray=img;
-    if(img.channels()!=1)
+    Search search{detectors[thread], img, undistorter!=NULL && undistorter->fits(img) ? undistorter : NULL, tagId, {}, false};
+    if(search.img.channels()!=1)
     {
-      cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
+      cv::cvtColor(img, search.img, cv::COLOR_BGR2GRAY);
     }
-    image_u8_t im={gray.cols, gray.rows, (int32_t)gray.step, gray.data};
-    apriltag_detector_t* td=detectors[thread];
-    const int firstDecimate=settings.quick ? 2 : 1;
-    for(int decimate=firstDecimate; decimate<=4 && frame.tags.empty(); decimate*=2)
+    auto followPrevious=[&]()
     {
-      td->quad_decimate=(float)decimate;
-      zarray_t* detections=apriltag_detector_detect(td, &im);
-      float clarity=0;
-      for(int i=0; i<zarray_size(detections); i++)
+      if(previous!=NULL)
       {
-        apriltag_detection_t* det;
-        zarray_get(detections,i,&det);
-        Observation tag;
-        tag.id=det->id;
-        const double margin=img.cols/200.0;
-        tag.nearEdge=false;
-        for(int j=0; j<4; j++)
+        for(const Observation &tag : previous->tags)
         {
-          tag.corners[j]=cv::Vec2d(det->p[j][0],det->p[j][1]);
-          tag.nearEdge=tag.nearEdge || det->p[j][0]<margin || det->p[j][1]<margin || det->p[j][0]>img.cols-margin || det->p[j][1]>img.rows-margin;
-        }
-        //The detections are sorted by id. If there are several with the same one, only the clearest is the tag.
-        bool isCopy=!frame.tags.empty() && frame.tags.back().id==det->id;
-        if((tagId==-1 || det->id==tagId) && !isCopy)
-        {
-          frame.tags.push_back(tag);
-          clarity=det->decision_margin;
-        }
-        else if(isCopy && det->decision_margin>clarity)
-        {
-          frame.tags.back()=tag;
-          clarity=det->decision_margin;
+          if(!search.found.count(tag.id))
+          {
+            lookAround(search, tag, 0.3);
+          }
         }
       }
-      apriltag_detections_destroy(detections);
-      frame.blurry=decimate!=firstDecimate;
+    };
+    if(tagId!=-1)
+    {
+      followPrevious();
+    }
+
+    const cv::Rect everything(cv::Point(), img.size());
+    const int finest=settings.quick ? 2 : 1;
+    if(previous==NULL && (thorough || settings.family->bitsCorrected==0))//with so few bits, there are too many false detections to rely on a part of the image
+    {
+      for(int decimate=finest; decimate<=4 && search.found.empty(); decimate*=2)
+      {
+        search.found=run(search, everything, decimate);
+        search.blurry=decimate>finest;
+      }
+    }
+    else
+    {
+      //Large tags can be found quickly in a small version of the image.
+      for(int decimate=4; decimate>=finest && (search.found.empty() || (tagId==-1 && decimate==4)); decimate/=2)
+      {
+        for(const std::pair<const int,Detection> &candidate : run(search, everything, decimate))
+        {
+          if(search.found.count(candidate.first))
+          {
+            continue;
+          }
+          if(getDecimate(candidate.second.tag)>=decimate)
+          {
+            search.found.insert(candidate);
+          }
+          else if(!lookAround(search, candidate.second.tag, 0.15) && tagId!=-1)
+          {
+            search.found.insert(candidate);
+            search.blurry=true;
+          }
+        }
+        if(tagId==-1 && decimate==4)
+        {
+          followPrevious();//these are too small for this resolution
+        }
+      }
+    }
+    frame.blurry=search.blurry;
+    for(const std::pair<const int,Detection> &detection : search.found)
+    {
+      frame.tags.push_back(detection.second.tag);
     }
   }
 
 private:
+  struct Detection
+  {
+    Observation tag;
+    float clarity;
+  };
+
+  struct Search
+  {
+    apriltag_detector_t* td;
+    cv::Mat img;//gray
+    const Undistorter* undistorter;
+    int tagId;
+    std::map<int,Detection> found;
+    bool blurry;
+  };
+
+  /**
+   * Return how much the image can be scaled down to find this tag without losing accuracy. The corners are always refined in full resolution.
+   * */
+  int getDecimate(const Observation &tag) const
+  {
+    double side=INFINITY;
+    for(int i=0; i<4; i++)
+    {
+      side=std::min(side, cv::norm(tag.corners[i]-tag.corners[(i+1)%4]));
+    }
+    return side>=400 ? 4 : side>=160 || settings.quick ? 2 : 1;
+  }
+
+  /**
+   * Search the area around the tag, with a margin relative to its size. Return whether the tag was found there.
+   * */
+  bool lookAround(Search &search, const Observation &tag, double relativeMargin)
+  {
+    cv::Vec2d low=tag.corners[0];
+    cv::Vec2d high=low;
+    for(const cv::Vec2d &corner : tag.corners)
+    {
+      for(int i=0; i<2; i++)
+      {
+        low[i]=std::min(low[i],corner[i]);
+        high[i]=std::max(high[i],corner[i]);
+      }
+    }
+    //The detector works in blocks of 4x4 pixels of the scaled image. Keep them in the same place to get the same result as for the whole image.
+    const double margin=relativeMargin*std::max(high[0]-low[0],high[1]-low[1])+16;
+    const int block=16;
+    cv::Point from(cvFloor((low[0]-margin)/block)*block, cvFloor((low[1]-margin)/block)*block);
+    cv::Point to(cvCeil((high[0]+margin)/block)*block, cvCeil((high[1]+margin)/block)*block);
+    cv::Rect area=cv::Rect(from,to) & cv::Rect(cv::Point(),search.img.size());
+    if(area.width<block || area.height<block)
+    {
+      return false;
+    }
+    const int best=getDecimate(tag);
+    for(int decimate=best; decimate<=(search.tagId==-1 ? best : 4); decimate*=2)
+    {
+      std::map<int,Detection> detections=run(search, area, decimate);
+      std::map<int,Detection>::iterator found=detections.find(tag.id);
+      if(found==detections.end())
+      {
+        continue;
+      }
+      //The size may have changed since the previous image. The result shouldn't depend on it.
+      int actual=getDecimate(found->second.tag);
+      if(decimate==best && actual!=best)
+      {
+        std::map<int,Detection> again=run(search, area, actual);
+        if(again.count(tag.id))
+        {
+          found->second=again[tag.id];
+        }
+      }
+      search.found[tag.id]=found->second;
+      search.blurry=search.blurry || decimate>best;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Detect the wanted tags in a part of the image.
+   * */
+  std::map<int,Detection> run(Search &search, const cv::Rect &area, int decimate)
+  {
+    const cv::Size size=search.img.size();
+    cv::Mat part;
+    if(search.undistorter==NULL)
+    {
+      part=search.img(area);
+    }
+    else
+    {
+      part=search.undistorter->getPart(search.img, area);//the tags are found more precisely if their edges are straight
+    }
+    image_u8_t im={part.cols, part.rows, (int32_t)part.step, part.data};
+    search.td->quad_decimate=(float)decimate;
+    zarray_t* detections=apriltag_detector_detect(search.td, &im);
+    std::map<int,Detection> found;
+    for(int i=0; i<zarray_size(detections); i++)
+    {
+      apriltag_detection_t* det;
+      zarray_get(detections,i,&det);
+      if(search.tagId!=-1 && det->id!=search.tagId)
+      {
+        continue;
+      }
+      Detection detection;
+      detection.clarity=det->decision_margin;
+      Observation &tag=detection.tag;
+      tag.id=det->id;
+      tag.nearEdge=false;
+      bool isInside=true;
+      for(int j=0; j<4; j++)
+      {
+        double x=det->p[j][0]+area.x;
+        double y=det->p[j][1]+area.y;
+        tag.corners[j]=cv::Vec2d(x,y);
+        const double margin=size.width/200.0;
+        tag.nearEdge=tag.nearEdge || x<margin || y<margin || x>size.width-margin || y>size.height-margin;
+        //the tag may be cut off by the edge of the area
+        const double border=4;
+        isInside=isInside && (area.x==0 || x>area.x+border) && (area.y==0 || y>area.y+border) && (area.br().x==size.width || x<area.br().x-border) && (area.br().y==size.height || y<area.br().y-border);
+      }
+      //If there are several with the same id, only the clearest is the tag.
+      std::map<int,Detection>::iterator other=found.find(tag.id);
+      if(isInside && (other==found.end() || detection.clarity>other->second.clarity))
+      {
+        found[tag.id]=detection;
+      }
+    }
+    apriltag_detections_destroy(detections);
+    return found;
+  }
+
   const Settings &settings;
   apriltag_family_t* tf;
   std::vector<apriltag_detector_t*> detectors;
-};
-
-/**
- * Removes the lens distortion from images.
- * */
-class Undistorter
-{
-public:
-  Undistorter(const Camera &camera, cv::Size size) : size(size)
-  {
-    //for OpenCV, the center of the first pixel is at 0, for AprilTag at 0.5
-    cv::Matx33d K(camera.f,0,camera.cx-0.5, 0,camera.f,camera.cy-0.5, 0,0,1);
-    cv::initUndistortRectifyMap(K, cv::Vec4d(camera.k1,camera.k2,0,0), cv::noArray(), K, size, CV_16SC2, mapX, mapY);
-  }
-
-  /** Images of a different size are left alone. */
-  void apply(cv::Mat &img) const
-  {
-    if(img.size()==size)
-    {
-      cv::Mat undistorted;
-      cv::remap(img, undistorted, mapX, mapY, cv::INTER_CUBIC);
-      img=undistorted;
-    }
-  }
-
-private:
-  cv::Size size;
-  cv::Mat mapX;
-  cv::Mat mapY;
 };
 
 /**
@@ -497,7 +698,8 @@ std::string writeUndistorted(Footage &footage, const Undistorter &undistorter, c
 
   std::atomic<bool> failed{false};
   std::string first;
-  forEachFrame(footage, cv::IMREAD_COLOR|cv::IMREAD_ANYDEPTH, threads, "Undistorted", [&](int, Frame &frame, cv::Mat &img)
+  FrameReader reader(footage, cv::IMREAD_COLOR|cv::IMREAD_ANYDEPTH);
+  forEachFrame(reader, threads, 1, "Undistorted", [&](int, Frame &frame, cv::Mat &img, const Frame*)
   {
     if(img.size()!=size)
     {
@@ -564,7 +766,8 @@ bool writePhotogrammetry(Footage &footage, const Undistorter* undistorter, const
   std::filesystem::create_directories(folder+"/images", error);
   std::filesystem::create_directories(folder+"/sparse/0", error);
   std::atomic<bool> failed{false};
-  forEachFrame(footage, cv::IMREAD_COLOR, threads, "Exported", [&](int, Frame &frame, cv::Mat &img)
+  FrameReader reader(footage, cv::IMREAD_COLOR);
+  forEachFrame(reader, threads, 1, "Exported", [&](int, Frame &frame, cv::Mat &img, const Frame*)
   {
     std::map<const Frame*,size_t>::const_iterator position=positions.find(&frame);
     if(position!=positions.end())
@@ -654,10 +857,10 @@ bool writePhotogrammetry(Footage &footage, const Undistorter* undistorter, const
 /**
  * Write a video that shows where the tags are according to the track. Return whether it worked.
  * */
-bool writePreview(Footage &footage, const Camera &camera, const Undistorter* undistorter, cv::Size size, const TagMap &tags, const CameraPoses &poses, double tagSize)
+bool writePreview(Footage &footage, const Camera &camera, const Undistorter* undistorter, cv::Size size, int threads, const TagMap &tags, const CameraPoses &poses, double tagSize)
 {
   std::string path=footage.outputPath("preview.mp4");
-  double scale=std::min(1.0, 1920.0/std::max(size.width,size.height));
+  double scale=std::min(1.0, 1280.0/std::max(size.width,size.height));
   cv::Size outputSize(cvRound(size.width*scale/2)*2, cvRound(size.height*scale/2)*2);
   FrameReader reader(footage, cv::IMREAD_COLOR);
   cv::VideoWriter writer(path, cv::VideoWriter::fourcc('m','p','4','v'), reader.fps(), outputSize);
@@ -670,16 +873,10 @@ bool writePreview(Footage &footage, const Camera &camera, const Undistorter* und
   const std::vector<cv::Vec3d> corners=tagCorners(tagSize);
   const int thickness=std::max(1,outputSize.width/640);
   const cv::Scalar green(0,255,0), yellow(0,255,255), red(0,0,255);
-  cv::Mat img;
-  cv::Mat output;
-  size_t i=0;
-  while(Frame* frame=reader.next(img))
+  auto draw=[&](const Frame &frame, cv::Mat &img)
   {
-    const std::optional<Pose> &pose=poses[i++];
-    if(img.empty())
-    {
-      continue;
-    }
+    const std::optional<Pose> &pose=poses[frame.index];
+    cv::Mat output;
     if(undistorter!=NULL)
     {
       undistorter->apply(img);
@@ -704,7 +901,7 @@ bool writePreview(Footage &footage, const Camera &camera, const Undistorter* und
       //yellow tags are hidden or weren't detected, but this is where they should be
       for(const std::pair<const int,Pose> &tag : tags)
       {
-        bool seen=std::any_of(frame->tags.begin(),frame->tags.end(),[&](const Observation &o){return o.id==tag.first;});
+        bool seen=std::any_of(frame.tags.begin(),frame.tags.end(),[&](const Observation &o){return o.id==tag.first;});
         for(int corner=0; corner<4; corner++)
         {
           line(tag.second*corners[corner], tag.second*corners[(corner+1)%4], seen ? green : yellow);
@@ -719,9 +916,31 @@ bool writePreview(Footage &footage, const Camera &camera, const Undistorter* und
       line({0,0,0}, {0,-tagSize,0}, green);
       line({0,0,0}, {0,0,-tagSize}, cv::Scalar(255,0,0));
     }
-    text(std::to_string(frame->number)+(pose ? "" : " NOT TRACKED"), cv::Point(10*thickness,25*thickness), pose ? green : red);
-    writer.write(output);
-  }
+    text(std::to_string(frame.number)+(pose ? "" : " NOT TRACKED"), cv::Point(10*thickness,25*thickness), pose ? green : red);
+    return output;
+  };
+
+  std::mutex writerMutex;
+  std::map<size_t,cv::Mat> finished;//images waiting for the ones before them
+  size_t written=0;
+  forEachFrame(reader, threads, 1, "Previewed", [&](int, Frame &frame, cv::Mat &img, const Frame*)
+  {
+    cv::Mat output;
+    if(!img.empty())
+    {
+      output=draw(frame, img);
+    }
+    std::lock_guard<std::mutex> lock(writerMutex);
+    finished[frame.index]=output;
+    for(std::map<size_t,cv::Mat>::iterator next=finished.begin(); next!=finished.end() && next->first==written; next=finished.erase(next))
+    {
+      if(!next->second.empty())
+      {
+        writer.write(next->second);
+      }
+      written++;
+    }
+  });
   writer.release();
   printf("Preview saved to: %s\n",path.c_str());
   return true;
@@ -886,7 +1105,7 @@ int main(int argc, char *argv[])
   getopt_add_bool(getopt, 'e', "estimate-focal-length", 0, "Do not track the marker; instead, estimate the camera focal length in pixels from the provided footage.");
   getopt_add_bool(getopt, 'l', "estimate-lens", 0, "Like --estimate-focal-length, but estimate the lens distortion, too");
   getopt_add_bool(getopt, 'q', "quick", 0, "Speed up the process at the expense of reduced accuracy.");
-  getopt_add_int(getopt, 't', "threads", "0", "Number of threads; the default is one per core, but at most 8");
+  getopt_add_int(getopt, 't', "threads", "0", "Number of threads; the default is one per core, but at most 16");
 
   bool parsed=getopt_parse(getopt, argc, argv, 1);
   if(!parsed || getopt_get_bool(getopt, "help"))
@@ -930,8 +1149,8 @@ int main(int argc, char *argv[])
   }
   if(!threadsSpecified)
   {
-    //each thread needs about 230 MB for 4K footage
-    settings.threads=(int)std::clamp(std::thread::hardware_concurrency(),1u,8u);
+    //each thread can need about 230 MB for 4K footage
+    settings.threads=(int)std::clamp(std::thread::hardware_concurrency(),1u,16u);
   }
   cv::setNumThreads(settings.threads);
 
@@ -1048,43 +1267,53 @@ int main(int argc, char *argv[])
   {
     Detectors detectors(settings);
     FrameReader reader(footage, cv::IMREAD_GRAYSCALE);
-    cv::Mat img;
-    while(Frame* frame=referenceId==-1 ? reader.next(img) : NULL)
+    std::atomic<bool> stop{false};
+    std::mutex undistorterMutex;
+    forEachFrame(reader, settings.threads, 1, "Searched", [&](int thread, Frame &frame, cv::Mat &image, const Frame*)
     {
-      if(!undistorter && !estimate && !distortion.empty() && !img.empty())
+      if(!estimate && !distortion.empty() && !image.empty())
       {
-        setIntrinsics(img.size());
-        undistorter=std::make_unique<Undistorter>(camera, img.size());
+        std::lock_guard<std::mutex> lock(undistorterMutex);
+        if(!undistorter)
+        {
+          setIntrinsics(image.size());
+          undistorter=std::make_unique<Undistorter>(camera, image.size());
+        }
       }
-      if(undistorter)
+      detectors.detect(thread, image, undistorter.get(), -1, NULL, false, frame);
+      if(!frame.tags.empty())
       {
-        undistorter->apply(img);//the tags are found more precisely if their edges are straight
+        stop=true;
       }
-      detectors.detect(0, img, -1, *frame);
-      if(!frame->tags.empty())
-      {
-        referenceId=frame->tags[0].id;
-      }
-    }
+    }, &stop);
     if(footage.frames.empty())
     {
       fprintf(stderr,"ERROR: couldn't read the video %s\n",footage.path.c_str());
       return 1;
     }
-    if(referenceId==-1)
+    std::deque<Frame>::iterator firstTracked=std::find_if(footage.frames.begin(),footage.frames.end(),[](const Frame &frame){return !frame.tags.empty();});
+    if(firstTracked==footage.frames.end())
     {
       fprintf(stderr,"ERROR: no tag was found in any of the images.\n");
       return 1;
     }
-
-    forEachFrame(footage, cv::IMREAD_GRAYSCALE, settings.threads, "Processed", [&](int thread, Frame &frame, cv::Mat &image)
+    referenceId=firstTracked->tags[0].id;
+    std::vector<Observation> &firstTags=firstTracked->tags;
+    if(!multiTag)
     {
-      frame.tags.clear();
-      if(undistorter)
-      {
-        undistorter->apply(image);
-      }
-      detectors.detect(thread, image, multiTag ? -1 : referenceId, frame);
+      firstTags.resize(1);
+    }
+    //How many images after it were searched depends on the number of threads, but the result shouldn't.
+    for(std::deque<Frame>::iterator frame=firstTracked+1; frame!=footage.frames.end(); frame++)
+    {
+      frame->tags.clear();
+    }
+    reader.restartAt(firstTracked->index+1);
+
+    //The threads get consecutive images, because the tag is usually close to where it was in the previous one. The images of a video have to be kept in memory.
+    forEachFrame(reader, settings.threads, footage.isVideo ? 4 : 8, "Processed", [&](int thread, Frame &frame, cv::Mat &image, const Frame* previous)
+    {
+      detectors.detect(thread, image, undistorter.get(), multiTag ? -1 : referenceId, previous, multiTag, frame);
     });
   }
 
@@ -1178,7 +1407,7 @@ int main(int argc, char *argv[])
   {
     return 1;
   }
-  if(preview && !writePreview(footage, camera, undistorter.get(), size, tags, poses, tagSizeMeters))
+  if(preview && !writePreview(footage, camera, undistorter.get(), size, settings.threads, tags, poses, tagSizeMeters))
   {
     return 1;
   }

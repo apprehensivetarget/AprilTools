@@ -34,7 +34,7 @@ Phones often record with a variable frame rate, which makes the footage drift fr
 | `--preview` | Write a video (`preview.mp4`) with the tags drawn on the footage: green where they were detected, yellow where they should be but weren't seen |
 | `--photogrammetry`, `--max-images` | [Export for making a 3D model](#3d-models-and-gaussian-splats) |
 | `--family` | Kind of tag, for example `tagStandard41h12`. The default is `tag36h11`, which is the one in the pdf |
-| `--threads` | Number of threads. The default is one per core, but at most 8; each one needs about 230 MB for 4K footage |
+| `--threads` | Number of threads. The default is one per core, but at most 16; each one can need about 230 MB for 4K footage |
 
 ### Focal length
 The program can estimate the focal length from footage in which the tag is seen at an angle:
@@ -44,7 +44,7 @@ apriltools --path "C:/myFootage" --estimate-focal-length
 This doesn't track the footage, but prints the focal length to use with `--focal-length-pixels`. You only have to do this once for each camera, zoom and resolution.
 
 ### Several tags
-Normally, only one tag is tracked: the one with the lowest id in the first image that has any. With `--multi-tag`, the camera is tracked as long as any of the tags is visible, and more precisely. The first tag is the origin of the scene. For this to work:
+Normally, only one tag is tracked: the one with the lowest id in the first image that has any. Small tags are ignored there if there is a large one. With `--multi-tag`, the camera is tracked as long as any of the tags is visible, and more precisely. The first tag is the origin of the scene. For this to work:
 - All tags have to be the same size, and each one needs a different id (use different pages of the pdf).
 - They must not move relative to each other. They can be at any angle and distance.
 - Each tag has to be seen together with another one in a few images, so that the program can find out where it is.
